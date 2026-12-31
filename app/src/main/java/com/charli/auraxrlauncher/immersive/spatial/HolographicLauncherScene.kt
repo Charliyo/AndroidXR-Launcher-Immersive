@@ -223,19 +223,32 @@ class HolographicLauncherScene(
         }
     }
 
-    private suspend fun loadAllModels(): LoadedModels = withContext(Dispatchers.IO) {
-        suspend fun load(assetPath: String): GltfModel {
-            val bytes = activity.assets.open(assetPath).use { it.readBytes() }
-            return GltfModel.create(session, bytes, assetPath)
+    private suspend fun loadAllModels(): LoadedModels {
+        val rawBytes = withContext(Dispatchers.IO) {
+            listOf(
+                ASSET_ORB_CYAN,
+                ASSET_ORB_EMERALD,
+                ASSET_ORB_VIOLET,
+                ASSET_ORB_AMBER,
+                ASSET_FINGER_CURSOR,
+                ASSET_VR_DOME,
+                ASSET_CONSTELLATION_CAGE,
+            ).associateWith { assetPath ->
+                activity.assets.open(assetPath).use { it.readBytes() }
+            }
         }
-        LoadedModels(
-            cyan = load(ASSET_ORB_CYAN),
-            emerald = load(ASSET_ORB_EMERALD),
-            violet = load(ASSET_ORB_VIOLET),
-            amber = load(ASSET_ORB_AMBER),
-            fingerCursor = load(ASSET_FINGER_CURSOR),
-            vrDome = load(ASSET_VR_DOME),
-            cage = load(ASSET_CONSTELLATION_CAGE),
+        // Impress JNI requires GltfModel.create(...) to execute on the main/UI thread.
+        suspend fun createOnMain(assetPath: String): GltfModel =
+            GltfModel.create(session, rawBytes.getValue(assetPath), assetPath)
+
+        return LoadedModels(
+            cyan = createOnMain(ASSET_ORB_CYAN),
+            emerald = createOnMain(ASSET_ORB_EMERALD),
+            violet = createOnMain(ASSET_ORB_VIOLET),
+            amber = createOnMain(ASSET_ORB_AMBER),
+            fingerCursor = createOnMain(ASSET_FINGER_CURSOR),
+            vrDome = createOnMain(ASSET_VR_DOME),
+            cage = createOnMain(ASSET_CONSTELLATION_CAGE),
         )
     }
 
