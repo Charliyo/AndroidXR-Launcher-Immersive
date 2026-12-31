@@ -89,10 +89,15 @@ class HolographicLauncherScene(
         private const val ASSET_FINGER_CURSOR = "models/finger_cursor.glb"
         private const val ASSET_VR_DOME = "models/vr_dome_env.glb"
         private const val ASSET_CONSTELLATION_CAGE = "models/constellation_cage.glb"
+        private const val ASSET_LASER_BEAM = "models/laser_beam.glb"
+        private const val ASSET_LASER_RETICLE = "models/laser_reticle.glb"
 
         private const val BUBBLE_FACE_SIZE_M = 0.092f
         private const val BUBBLE_FACE_Z_OFFSET_M = 0.002f
         private const val POKE_PUSH_MAX_M = 0.025f
+        private const val DEFAULT_LASER_LENGTH_M = 0.85f
+        private const val LASER_HIT_RADIUS_M = 0.088f
+        private val LASER_ORIGIN_IN_ROOT = Vec3(0.11f, -0.20f, -0.06f)
 
         private val iconCache = ConcurrentHashMap<String, Drawable>()
     }
@@ -105,6 +110,8 @@ class HolographicLauncherScene(
         val fingerCursor: GltfModel,
         val vrDome: GltfModel,
         val cage: GltfModel,
+        val laserBeam: GltfModel,
+        val laserReticle: GltfModel,
     )
 
     private class OrbNode(
@@ -123,6 +130,7 @@ class HolographicLauncherScene(
         var lastState: PokeState = PokeState.IDLE,
         var lastDepth: Float = -1f,
         var hoveredByRay: Boolean = false,
+        var hoveredByLaser: Boolean = false,
     )
 
     private val mainExecutor = activity.mainExecutor
@@ -130,7 +138,13 @@ class HolographicLauncherScene(
     private var cageEntity: GltfModelEntity? = null
     private var leftFingerCursor: GltfModelEntity? = null
     private var rightFingerCursor: GltfModelEntity? = null
+    private var laserBeamEntity: GltfModelEntity? = null
+    private var laserReticleEntity: GltfModelEntity? = null
     private var models: LoadedModels? = null
+    private var puckLaserController: PuckLaserController? = null
+    private var currentLaserDir: Vec3 = Vec3(0f, 0f, -1f)
+    private var currentLaserHitNode: OrbNode? = null
+    private var laserActive = false
 
     private val appNodes = mutableListOf<OrbNode>()
     private val utilityNodes = mutableListOf<OrbNode>()
@@ -209,6 +223,12 @@ class HolographicLauncherScene(
             rightFingerCursor = GltfModelEntity.create(session, loaded.fingerCursor, Pose.Identity, root).also {
                 it.setEnabled(false)
             }
+            laserBeamEntity = GltfModelEntity.create(session, loaded.laserBeam, Pose.Identity, root).also {
+                it.setEnabled(false)
+            }
+            laserReticleEntity = GltfModelEntity.create(session, loaded.laserReticle, Pose.Identity, root).also {
+                it.setEnabled(false)
+            }
 
             toneGenerator = runCatching {
                 ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55)
@@ -218,6 +238,8 @@ class HolographicLauncherScene(
             tryConfigureTracking()
             spawnUtilityOrbs()
             startObservingApps()
+            startPuckLaser()
+            Log.i(TAG, "Spawned 3D puck laser beam + reticle entities")
         } catch (t: Throwable) {
             Log.e(TAG, "setupSpatialScene failed", t)
         }
@@ -233,6 +255,8 @@ class HolographicLauncherScene(
                 ASSET_FINGER_CURSOR,
                 ASSET_VR_DOME,
                 ASSET_CONSTELLATION_CAGE,
+                ASSET_LASER_BEAM,
+                ASSET_LASER_RETICLE,
             ).associateWith { assetPath ->
                 activity.assets.open(assetPath).use { it.readBytes() }
             }
@@ -249,6 +273,8 @@ class HolographicLauncherScene(
             fingerCursor = createOnMain(ASSET_FINGER_CURSOR),
             vrDome = createOnMain(ASSET_VR_DOME),
             cage = createOnMain(ASSET_CONSTELLATION_CAGE),
+            laserBeam = createOnMain(ASSET_LASER_BEAM),
+            laserReticle = createOnMain(ASSET_LASER_RETICLE),
         )
     }
 
@@ -365,6 +391,7 @@ class HolographicLauncherScene(
     }
 
     fun recenterToHead() {
+        puckLaserController?.recenter()
         runCatching {
             val arDevice = ArDevice.getInstance(session)
             val state = arDevice.state.value
@@ -627,17 +654,114 @@ class HolographicLauncherScene(
         return node
     }
 
+    fun startPuckLaser() {
+        if (disposed) return
+        if (puckLaserController == null) {
+            puckLaserController = PuckLaserController(activity) { dir, active ->
+                if (!disposed) {
+                    currentLaserDir = dir
+                    laserActive = active
+                    updateLaserBeamAndHitTest()
+                }
+            }
+        }
+        puckLaserController?.start()
+    }
+
+    fun stopPuckLaser() {
+        puckLaserController?.stop()
+        laserBeamEntity?.setEnabled(false)
+        laserReticleEntity?.setEnabled(false)
+        currentLaserHitNode?.let { prev ->
+            prev.hoveredByLaser = false
+            refreshNodeHoverVisual(prev)
+        }
+        currentLaserHitNode = null
+    }
+
+    fun recenterLaser() {
+        puckLaserController?.recenter()
+        playConfirmTone()
+        Log.i(TAG, "Laser recentered forward")
+    }
+
+    fun triggerLaserClick(): Boolean {
+        val hitNode = currentLaserHitNode ?: return false
+        Log.i(TAG, "Laser click triggered ${hitNode.id}")
+        playConfirmTone()
+        hitNode.onTrigger()
+        return true
+    }
+
+    fun cycleLayer(delta: Int) {
+        if (pageCount <= 1) return
+        currentPage = ((currentPage + delta) % pageCount + pageCount) % pageCount
+        rebuildAppOrbs()
+        playConfirmTone()
+    }
+
+    private fun updateLaserBeamAndHitTest() {
+        val beam = laserBeamEntity ?: return
+        val reticle = laserReticleEntity ?: return
+        if (!laserActive || disposed) {
+            beam.setEnabled(false)
+            reticle.setEnabled(false)
+            return
+        }
+
+        val origin = LASER_ORIGIN_IN_ROOT
+        val dir = currentLaserDir.normalized()
+        val beamRot = PuckLaserMath.orientationFromMinusZ(dir).toXrQuat()
+
+        val allNodes = ArrayList<OrbNode>(appNodes.size + utilityNodes.size)
+        allNodes.addAll(appNodes)
+        allNodes.addAll(utilityNodes)
+
+        val targets = allNodes.map { LaserTarget(it.id, it.homePos, LASER_HIT_RADIUS_M) }
+        val hit = PuckLaserMath.findClosestOrbHit(origin, dir, targets, LASER_HIT_RADIUS_M)
+        val beamLen = (hit?.distanceM ?: DEFAULT_LASER_LENGTH_M).coerceIn(0.15f, 1.4f)
+        val endPoint = hit?.hitPoint ?: (origin + dir * beamLen)
+
+        beam.setEnabled(true)
+        beam.setPose(Pose(origin.toXrVector3(), beamRot), Space.PARENT)
+        beam.setScale(Vector3(1f, 1f, beamLen), Space.PARENT)
+
+        reticle.setEnabled(true)
+        reticle.setPose(Pose(endPoint.toXrVector3(), beamRot), Space.PARENT)
+        reticle.setScale(if (hit != null) 1.25f else 0.85f, Space.PARENT)
+
+        val newHitNode = hit?.let { h -> allNodes.firstOrNull { it.id == h.targetId } }
+        if (newHitNode !== currentLaserHitNode) {
+            currentLaserHitNode?.let { prev ->
+                prev.hoveredByLaser = false
+                refreshNodeHoverVisual(prev)
+            }
+            currentLaserHitNode = newHitNode
+            newHitNode?.let { next ->
+                next.hoveredByLaser = true
+                refreshNodeHoverVisual(next)
+            }
+        }
+    }
+
+    private fun refreshNodeHoverVisual(node: OrbNode) {
+        val effectiveState = when {
+            node.detector.state != PokeState.IDLE -> node.detector.state
+            node.hoveredByLaser || node.hoveredByRay -> PokeState.PROXIMITY
+            else -> PokeState.IDLE
+        }
+        applyVisualState(node, effectiveState, node.lastDepth.coerceAtLeast(0f))
+    }
+
     private fun handleRayInputEvent(node: OrbNode, event: InputEvent) {
         when (event.action) {
             InputEvent.Action.HOVER_ENTER -> {
                 node.hoveredByRay = true
-                applyVisualState(node, PokeState.PROXIMITY, 0f)
+                refreshNodeHoverVisual(node)
             }
             InputEvent.Action.HOVER_EXIT -> {
                 node.hoveredByRay = false
-                if (node.detector.state == PokeState.IDLE) {
-                    applyVisualState(node, PokeState.IDLE, 0f)
-                }
+                refreshNodeHoverVisual(node)
             }
             InputEvent.Action.UP -> {
                 node.onTrigger()
@@ -731,7 +855,7 @@ class HolographicLauncherScene(
                 node.detector.reset()
             }
 
-            val effectiveState = if (update.state == PokeState.IDLE && node.hoveredByRay) {
+            val effectiveState = if (update.state == PokeState.IDLE && (node.hoveredByRay || node.hoveredByLaser)) {
                 PokeState.PROXIMITY
             } else {
                 update.state
@@ -791,16 +915,22 @@ class HolographicLauncherScene(
 
     fun dispose() {
         disposed = true
+        stopPuckLaser()
+        puckLaserController = null
         observeJob?.cancel()
         observeJob = null
         trackingJobs.forEach { it.cancel() }
         trackingJobs.clear()
         clearNodes(appNodes)
         clearNodes(utilityNodes)
+        runCatching { laserBeamEntity?.parent = null }
+        runCatching { laserReticleEntity?.parent = null }
         runCatching { leftFingerCursor?.parent = null }
         runCatching { rightFingerCursor?.parent = null }
         runCatching { cageEntity?.parent = null }
         runCatching { rootEntity?.parent = null }
+        laserBeamEntity = null
+        laserReticleEntity = null
         leftFingerCursor = null
         rightFingerCursor = null
         cageEntity = null
@@ -813,6 +943,8 @@ class HolographicLauncherScene(
         translation = Vector3(position.x, position.y, position.z),
         rotation = Quaternion(rotation.x, rotation.y, rotation.z, rotation.w),
     )
+
+    private fun Quat.toXrQuat(): Quaternion = Quaternion(x, y, z, w)
 
     private fun Vector3.toVec3(): Vec3 = Vec3(x, y, z)
     private fun Vec3.toXrVector3(): Vector3 = Vector3(x, y, z)

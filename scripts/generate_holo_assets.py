@@ -490,6 +490,77 @@ def build_constellation_cage(path):
     gb.write(path)
 
 
+def make_tapered_cylinder_z(length, r_start, r_end, sides=10):
+    """Tapered cylinder extending along -Z from z=0.0 to z=-length."""
+    positions = []
+    normals = []
+    indices = []
+    for z, rad in ((0.0, r_start), (-length, r_end)):
+        for s in range(sides):
+            ang = 2.0 * math.pi * s / sides
+            ca, sa = math.cos(ang), math.sin(ang)
+            positions.append((rad * ca, rad * sa, z))
+            normals.append(_normalize((ca, sa, 0.0)))
+    for s in range(sides):
+        ns = (s + 1) % sides
+        a, b, c, d = s, ns, sides + s, sides + ns
+        indices.extend([a, c, b, b, c, d])
+    return positions, normals, indices
+
+
+def build_laser_beam(path):
+    gb = GlbBuilder("LaserBeam")
+    outer_mat = gb.add_material(
+        "LaserGlowOuter",
+        base_color=(0.36, 0.88, 1.0, 0.55),
+        metallic=0.0,
+        roughness=0.1,
+        emissive=(0.36, 0.88, 1.0),
+        alpha_mode="BLEND",
+        double_sided=True,
+    )
+    core_mat = gb.add_material(
+        "LaserCoreInner",
+        base_color=(0.88, 0.99, 1.0, 0.95),
+        metallic=0.0,
+        roughness=0.05,
+        emissive=(0.85, 0.98, 1.0),
+        alpha_mode="BLEND",
+        double_sided=True,
+    )
+    gb.add_primitive(*make_tapered_cylinder_z(1.0, 0.0028, 0.0016, sides=10), outer_mat)
+    gb.add_primitive(*make_tapered_cylinder_z(1.0, 0.0011, 0.0007, sides=8), core_mat)
+    gb.write(path)
+
+
+def build_laser_reticle(path):
+    gb = GlbBuilder("LaserReticle")
+    ring_mat = gb.add_material(
+        "ReticleRing",
+        base_color=(0.55, 1.0, 0.94, 0.92),
+        metallic=0.0,
+        roughness=0.08,
+        emissive=(0.55, 1.0, 0.94),
+        alpha_mode="BLEND",
+        double_sided=True,
+    )
+    dot_mat = gb.add_material(
+        "ReticleCore",
+        base_color=(1.0, 1.0, 1.0, 0.98),
+        metallic=0.0,
+        roughness=0.05,
+        emissive=(0.95, 1.0, 1.0),
+        alpha_mode="BLEND",
+        double_sided=True,
+    )
+    # Ring oriented in XY plane (facing along Z toward user when rotated to ray normal)
+    ring_mesh = make_torus(0.015, 0.0026, major_segs=32, minor_segs=8, rx=math.radians(90.0))
+    dot_mesh = make_sphere(0.0052, segs=14, rings=10)
+    gb.add_primitive(*ring_mesh, ring_mat)
+    gb.add_primitive(*dot_mesh, dot_mat)
+    gb.write(path)
+
+
 def main():
     out_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app", "src", "main", "assets", "models"))
     os.makedirs(out_dir, exist_ok=True)
@@ -540,6 +611,8 @@ def main():
     build_finger_cursor(os.path.join(out_dir, "finger_cursor.glb"))
     build_vr_dome_env(os.path.join(out_dir, "vr_dome_env.glb"))
     build_constellation_cage(os.path.join(out_dir, "constellation_cage.glb"))
+    build_laser_beam(os.path.join(out_dir, "laser_beam.glb"))
+    build_laser_reticle(os.path.join(out_dir, "laser_reticle.glb"))
 
 
 if __name__ == "__main__":

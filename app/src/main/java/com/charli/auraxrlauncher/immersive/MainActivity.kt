@@ -6,8 +6,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
+import android.view.MotionEvent
+import kotlin.math.abs
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,6 +57,11 @@ class MainActivity : ComponentActivity() {
     private var holoScene: HolographicLauncherScene? = null
     private val statusText = mutableStateOf("Preparing Jetpack XR holographic orbs…")
     private val fullSpaceAvailable = mutableStateOf(false)
+
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var touchDownTimeMs = 0L
+    private var longPressHandled = false
 
     private val xrPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -205,6 +214,71 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val scene = holoScene
+        if (scene != null) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    touchDownX = ev.rawX
+                    touchDownY = ev.rawY
+                    touchDownTimeMs = SystemClock.uptimeMillis()
+                    longPressHandled = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = abs(ev.rawX - touchDownX)
+                    val dy = abs(ev.rawY - touchDownY)
+                    val held = SystemClock.uptimeMillis() - touchDownTimeMs
+                    if (!longPressHandled && held >= 550L && dx < 24f && dy < 24f) {
+                        longPressHandled = true
+                        scene.recenterLaser()
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = ev.rawX - touchDownX
+                    val dy = ev.rawY - touchDownY
+                    val held = SystemClock.uptimeMillis() - touchDownTimeMs
+                    if (longPressHandled) {
+                        return true
+                    }
+                    if (abs(dx) > 110f && abs(dx) > abs(dy) * 1.5f) {
+                        scene.cycleLayer(if (dx < 0f) 1 else -1)
+                        return true
+                    }
+                    if (held < 350L && abs(dx) < 24f && abs(dy) < 24f) {
+                        if (scene.triggerLaserClick()) return true
+                    }
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS &&
+            (ev.actionButton and MotionEvent.BUTTON_PRIMARY) != 0
+        ) {
+            if (holoScene?.triggerLaserClick() == true) return true
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_BUTTON_A -> {
+                    if (holoScene?.triggerLaserClick() == true) return true
+                }
+                KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    holoScene?.recenterLaser()
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onResume() {
         super.onResume()
         AppStateRepository.isLauncherVisible.value = true
@@ -212,9 +286,11 @@ class MainActivity : ComponentActivity() {
         AppStateRepository.refreshInstalledApps(this)
         AutoWifiAdbManager.loadPrefs(this)
         AutoWifiAdbManager.evaluateNow(this)
+        holoScene?.startPuckLaser()
     }
 
     override fun onPause() {
+        holoScene?.stopPuckLaser()
         AppStateRepository.isLauncherVisible.value = false
         super.onPause()
     }
