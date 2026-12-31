@@ -1,0 +1,227 @@
+package com.charli.auraxrlauncher.immersive
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.provider.Settings
+import android.util.Log
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.xr.runtime.Session
+import androidx.xr.runtime.SessionCreateSuccess
+import androidx.xr.scenecore.scene
+import com.charli.auraxrlauncher.immersive.adb.AutoWifiAdbManager
+import com.charli.auraxrlauncher.immersive.data.AppStateRepository
+import com.charli.auraxrlauncher.immersive.spatial.HolographicLauncherScene
+
+class MainActivity : ComponentActivity() {
+
+    companion object {
+        private const val TAG = "AuraXRLauncherHolo"
+        const val PERMISSION_HAND_TRACKING = "android.permission.HAND_TRACKING"
+    }
+
+    private var xrSession: Session? = null
+    private var holoScene: HolographicLauncherScene? = null
+    private val statusText = mutableStateOf("Preparing Jetpack XR holographic orbs…")
+    private val fullSpaceAvailable = mutableStateOf(false)
+
+    private val handPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        Log.i(TAG, "HAND_TRACKING permission result: $granted")
+        if (granted) {
+            holoScene?.refresh()
+        }
+    }
+
+    private val packageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            AppStateRepository.clearIconCache()
+            AppStateRepository.refreshInstalledApps(context)
+        }
+    }
+
+    private val dismissReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            moveTaskToBack(true)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        AppStateRepository.loadServicePrefs(this)
+        AppStateRepository.refreshInstalledApps(this)
+        AppStateRepository.refreshUsageStats(this)
+        AutoWifiAdbManager.loadPrefs(this)
+        AutoWifiAdbManager.evaluateNow(this)
+
+        val pkgFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        registerReceiver(packageReceiver, pkgFilter, RECEIVER_EXPORTED)
+        registerReceiver(
+            dismissReceiver,
+            IntentFilter(AppStateRepository.ACTION_DISMISS_LAUNCHER),
+            RECEIVER_NOT_EXPORTED,
+        )
+
+        if (ContextCompat.checkSelfPermission(this, PERMISSION_HAND_TRACKING)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            handPermissionLauncher.launch(PERMISSION_HAND_TRACKING)
+        }
+
+        initJetpackXr()
+
+        setContent {
+            // Minimal fallback surface shown only if running in Home Space before entering Full Space.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(Color(0xDD0D1626))
+                        .border(1.5.dp, Color(0xAA4EC9FF), RoundedCornerShape(28.dp))
+                        .padding(28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = "Aura XR Launcher — Holographic Mode",
+                        color = Color.White,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = statusText.value,
+                        color = Color(0xFFB8E2FF),
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(18.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color(0xFF1A4B7A))
+                            .border(1.dp, Color(0xFF64D2FF), RoundedCornerShape(20.dp))
+                            .clickable {
+                                xrSession?.scene?.requestFullSpaceMode()
+                                holoScene?.start()
+                            }
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                    ) {
+                        Text(
+                            text = if (fullSpaceAvailable.value) "Re-enter Holographic Mode" else "Enter Full Space Holographic Mode",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun initJetpackXr() {
+        runCatching {
+            when (val result = Session.create(this)) {
+                is SessionCreateSuccess -> {
+                    val session = result.session
+                    xrSession = session
+                    fullSpaceAvailable.value = true
+                    statusText.value = "Full Space active — look around for your 3D app orbs."
+                    Log.i(TAG, "Jetpack XR Session created successfully")
+
+                    val scene = HolographicLauncherScene(
+                        activity = this,
+                        scope = lifecycleScope,
+                        session = session,
+                        onLaunchApp = { pkg ->
+                            AppStateRepository.launchApp(this@MainActivity, pkg)
+                        },
+                        onRefreshApps = {
+                            AppStateRepository.clearIconCache()
+                            AppStateRepository.refreshUsageStats(this@MainActivity)
+                            AppStateRepository.refreshInstalledApps(this@MainActivity)
+                        },
+                        onOpenAccessibilitySettings = {
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        },
+                        onOpenUsageSettings = {
+                            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                        },
+                    )
+                    holoScene = scene
+                    scene.start()
+                }
+                else -> {
+                    statusText.value = "Jetpack XR session unavailable on this device: $result"
+                    Log.w(TAG, "Session.create returned $result")
+                }
+            }
+        }.onFailure {
+            statusText.value = "Failed to initialize Jetpack XR: ${it.message}"
+            Log.e(TAG, "Session.create threw", it)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AppStateRepository.isLauncherVisible.value = true
+        AppStateRepository.refreshUsageStats(this)
+        AppStateRepository.refreshInstalledApps(this)
+        AutoWifiAdbManager.loadPrefs(this)
+        AutoWifiAdbManager.evaluateNow(this)
+    }
+
+    override fun onPause() {
+        AppStateRepository.isLauncherVisible.value = false
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        holoScene?.dispose()
+        holoScene = null
+        runCatching { unregisterReceiver(packageReceiver) }
+        runCatching { unregisterReceiver(dismissReceiver) }
+        super.onDestroy()
+    }
+}

@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Aura XR Launcher (Holo)</string>
+    <string name="accessibility_service_description">Triggers the holographic Aura XR Launcher on a double tap of the glasses Home button and keeps Home Wi-Fi wireless ADB enabled.</string>
+</resources>
