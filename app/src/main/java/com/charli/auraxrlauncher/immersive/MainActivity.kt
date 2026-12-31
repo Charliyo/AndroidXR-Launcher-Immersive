@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import kotlin.math.abs
@@ -214,9 +215,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isPuckInputEvent(ev: MotionEvent): Boolean {
+        if (ev.isFromSource(InputDevice.SOURCE_TOUCHPAD) ||
+            ev.isFromSource(InputDevice.SOURCE_MOUSE)
+        ) {
+            return true
+        }
+        val devName = ev.device?.name?.lowercase() ?: return false
+        return devName.contains("padxr") ||
+            devName.contains("iqs9150") ||
+            devName.contains("trackpad") ||
+            devName.contains("air mouse")
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val scene = holoScene
-        if (scene != null) {
+        if (scene != null && isPuckInputEvent(ev)) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     touchDownX = ev.rawX
