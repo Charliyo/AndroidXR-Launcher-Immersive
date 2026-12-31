@@ -46,6 +46,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val TAG = "AuraXRLauncherHolo"
         const val PERMISSION_HAND_TRACKING = "android.permission.HAND_TRACKING"
+        const val PERMISSION_HEAD_TRACKING = "android.permission.HEAD_TRACKING"
     }
 
     private var xrSession: Session? = null
@@ -53,11 +54,11 @@ class MainActivity : ComponentActivity() {
     private val statusText = mutableStateOf("Preparing Jetpack XR holographic orbs…")
     private val fullSpaceAvailable = mutableStateOf(false)
 
-    private val handPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        Log.i(TAG, "HAND_TRACKING permission result: $granted")
-        if (granted) {
+    private val xrPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        Log.i(TAG, "XR permission results: $results")
+        if (results.values.any { it }) {
             holoScene?.refresh()
         }
     }
@@ -97,10 +98,11 @@ class MainActivity : ComponentActivity() {
             RECEIVER_NOT_EXPORTED,
         )
 
-        if (ContextCompat.checkSelfPermission(this, PERMISSION_HAND_TRACKING)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            handPermissionLauncher.launch(PERMISSION_HAND_TRACKING)
+        val missingPerms = listOf(PERMISSION_HAND_TRACKING, PERMISSION_HEAD_TRACKING).filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missingPerms.isNotEmpty()) {
+            xrPermissionsLauncher.launch(missingPerms.toTypedArray())
         }
 
         initJetpackXr()

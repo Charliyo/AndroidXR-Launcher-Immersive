@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.SystemClock
 import android.text.TextUtils
 import android.util.Log
@@ -19,28 +21,27 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleCoroutineScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.xr.arcore.ArDevice
 import androidx.xr.arcore.Hand
 import androidx.xr.arcore.HandJointType
 import androidx.xr.arcore.TrackingState
+import androidx.xr.runtime.DeviceTrackingMode
 import androidx.xr.runtime.HandTrackingMode
 import androidx.xr.runtime.Session
 import androidx.xr.runtime.SessionConfigureSuccess
 import androidx.xr.runtime.math.FloatSize2d
-import androidx.xr.runtime.math.IntSize2d
 import androidx.xr.runtime.math.Pose
 import androidx.xr.runtime.math.Quaternion
-import androidx.xr.runtime.math.Ray
 import androidx.xr.runtime.math.Vector3
 import androidx.xr.scenecore.Entity
-import androidx.xr.scenecore.EntityMoveListener
 import androidx.xr.scenecore.GltfModel
 import androidx.xr.scenecore.GltfModelEntity
 import androidx.xr.scenecore.InputEvent
 import androidx.xr.scenecore.InteractableComponent
-import androidx.xr.scenecore.MovableComponent
 import androidx.xr.scenecore.PanelEntity
 import androidx.xr.scenecore.Space
 import androidx.xr.scenecore.SpatialCapability
+import androidx.xr.scenecore.SpatialEnvironment
 import androidx.xr.scenecore.scene
 import com.charli.auraxrlauncher.immersive.MainActivity
 import com.charli.auraxrlauncher.immersive.data.AppStateRepository
@@ -52,16 +53,22 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
- * Renders the enhanced app launcher as real-space 3D holographic orbs using
- * Jetpack XR SceneCore (`GltfModelEntity` + lightweight native-View circular
- * `PanelEntity`), `InteractableComponent`, `MovableComponent.createCustomMovable`,
- * and lifecycle-scoped ARCore bare-hand proximity tracking.
+ * 360-degree room-scale stereo VR app launcher using Jetpack XR SceneCore + ARCore.
  *
- * Avoids `ComposeView` inside SceneCore `PanelEntity`s to prevent 19 simultaneous
- * `WindowRecomposer` / `SurfaceControlViewHost` trees, main-thread ANRs, and
- * heavy JNI local-reference churn.
+ * - Deep-space cosmic VR dome (`vr_dome_env.glb`) with `preferredPassthroughOpacity = 0f`
+ *   (toggleable between VR and MR passthrough via the 3D `VR/MR` utility orb).
+ * - Room-scale geodesic cage (`constellation_cage.glb`) centered around the user's head
+ *   (`ArDevice`) and horizontal yaw, surrounded by 32 crystal orbs across 3 staggered rings
+ *   plus 4 pokeable lower utility orbs (`VR/MR`, `Recenter`, `Layer`, `Sort`).
+ * - Exact poke-to-launch alignment: `HandJointType.INDEX_TIP` is transformed from
+ *   `PerceptionSpace` into `rootEntity` space, rendered with live 3D `finger_cursor.glb`
+ *   spheres, and tested directly against the unified orb center (`facePanel` `0.092 m`
+ *   seated inside the `r = 0.064 m` crystal orb at `z = +0.002 m`).
  */
 class HolographicLauncherScene(
     private val activity: ComponentActivity,
@@ -74,48 +81,76 @@ class HolographicLauncherScene(
 ) {
     companion object {
         private const val TAG = "AuraXRLauncherHolo"
-        private const val ORB_ASSET_IDLE = "models/app_bubble_orb.glb"
-        private const val ORB_ASSET_ACTIVE = "models/app_bubble_orb_active.glb"
-        private const val BUBBLE_FACE_SIZE_M = 0.145f
-        private const val BUBBLE_FACE_Z_OFFSET_M = 0.072f
-        private const val HAND_PROXIMITY_M = 0.12f
-        private const val PINCH_CLOSE_M = 0.032f
-        private const val PINCH_OPEN_M = 0.048f
+
+        private const val ASSET_ORB_CYAN = "models/app_orb_cyan.glb"
+        private const val ASSET_ORB_EMERALD = "models/app_orb_emerald.glb"
+        private const val ASSET_ORB_VIOLET = "models/app_orb_violet.glb"
+        private const val ASSET_ORB_AMBER = "models/app_orb_amber.glb"
+        private const val ASSET_FINGER_CURSOR = "models/finger_cursor.glb"
+        private const val ASSET_VR_DOME = "models/vr_dome_env.glb"
+        private const val ASSET_CONSTELLATION_CAGE = "models/constellation_cage.glb"
+
+        private const val BUBBLE_FACE_SIZE_M = 0.092f
+        private const val BUBBLE_FACE_Z_OFFSET_M = 0.002f
+        private const val POKE_PUSH_MAX_M = 0.025f
 
         private val iconCache = ConcurrentHashMap<String, Drawable>()
     }
 
-    private class BubbleNode(
-        val packageName: String,
+    private data class LoadedModels(
+        val cyan: GltfModel,
+        val emerald: GltfModel,
+        val violet: GltfModel,
+        val amber: GltfModel,
+        val fingerCursor: GltfModel,
+        val vrDome: GltfModel,
+        val cage: GltfModel,
+    )
+
+    private class OrbNode(
+        val id: String,
+        val label: String,
+        val homePos: Vec3,
         val homePose: Pose,
+        val outwardDir: Vec3,
         val anchor: Entity,
         val orbEntity: GltfModelEntity,
         val facePanel: PanelEntity,
         val faceView: BubbleFaceView,
-        val detector: GrabLaunchDetector,
-        var lastState: BubbleGrabState = BubbleGrabState.IDLE,
+        val detector: PokeLaunchDetector,
+        val accentColor: Int,
+        val onTrigger: () -> Unit,
+        var lastState: PokeState = PokeState.IDLE,
+        var lastDepth: Float = -1f,
+        var hoveredByRay: Boolean = false,
     )
 
     private val mainExecutor = activity.mainExecutor
     private var rootEntity: Entity? = null
-    private var controlPillEntity: PanelEntity? = null
-    private var controlPillView: ControlPillView? = null
-    private var idleOrbModel: GltfModel? = null
-    private var activeOrbModel: GltfModel? = null
-    private val activeNodes = mutableListOf<BubbleNode>()
+    private var cageEntity: GltfModelEntity? = null
+    private var leftFingerCursor: GltfModelEntity? = null
+    private var rightFingerCursor: GltfModelEntity? = null
+    private var models: LoadedModels? = null
 
+    private val appNodes = mutableListOf<OrbNode>()
+    private val utilityNodes = mutableListOf<OrbNode>()
+
+    private var vrModeEnabled = true
     private var currentPage = 0
     private var pageCount = 1
     private var sortOrder = SortOrder.ALPHABETICAL
-    private var statusMessage = "Reach out & grab an orb to launch"
-    private var handTrackingActive = false
+    private var hasAutoCentered = false
 
     private var latestApps: List<InstalledApp> = emptyList()
     private var latestOpenPackages: Set<String> = emptySet()
     private var lastRenderedSignature: String? = null
 
+    private var leftTipInRoot: Vec3? = null
+    private var rightTipInRoot: Vec3? = null
+
     private var observeJob: Job? = null
-    private val handJobs = mutableListOf<Job>()
+    private val trackingJobs = mutableListOf<Job>()
+    private var toneGenerator: ToneGenerator? = null
     private var initialized = false
     private var disposed = false
 
@@ -125,13 +160,7 @@ class HolographicLauncherScene(
         scope.launch {
             try {
                 session.scene.requestFullSpaceMode()
-                Log.i(TAG, "Requested Full Space mode for holographic launcher")
-
-                runCatching {
-                    session.scene.spatialEnvironment.preferredPassthroughOpacity = 1.0f
-                }.onFailure {
-                    Log.w(TAG, "Passthrough opacity adjustment unavailable", it)
-                }
+                Log.i(TAG, "Requested Full Space mode for 360-degree VR orb launcher")
 
                 val caps = session.scene.spatialCapabilities
                 Log.i(TAG, "Initial spatialCapabilities=$caps")
@@ -153,37 +182,211 @@ class HolographicLauncherScene(
     private suspend fun setupSpatialScene() {
         if (disposed || rootEntity != null) return
         try {
-            val idleBytes = withContext(Dispatchers.IO) {
-                activity.assets.open(ORB_ASSET_IDLE).use { it.readBytes() }
-            }
-            val activeBytes = withContext(Dispatchers.IO) {
-                activity.assets.open(ORB_ASSET_ACTIVE).use { it.readBytes() }
-            }
-            idleOrbModel = GltfModel.create(session, idleBytes, ORB_ASSET_IDLE)
-            activeOrbModel = GltfModel.create(session, activeBytes, ORB_ASSET_ACTIVE)
-            Log.i(TAG, "Loaded holographic orb GLB models (${idleBytes.size}B / ${activeBytes.size}B)")
+            val loaded = loadAllModels()
+            models = loaded
+            Log.i(TAG, "Loaded all 7 procedural 3D VR GLB models")
 
             val root = Entity.create(
                 session = session,
-                name = "AuraHoloConstellationRoot",
+                name = "AuraHoloVrConstellationRoot",
                 pose = Pose.Identity,
                 parent = session.scene.activitySpace,
             )
             rootEntity = root
 
-            // Hide the flat main panel window so everything lives as real-space 3D holographic items.
+            // Hide the flat main panel window so the entire experience is 360-degree room-scale VR.
             runCatching {
                 session.scene.mainPanelEntity.setEnabled(false)
             }.onFailure {
                 Log.w(TAG, "Could not hide mainPanelEntity", it)
             }
 
-            spawnControlPill(root)
-            tryEnableHandTracking()
+            cageEntity = GltfModelEntity.create(session, loaded.cage, Pose.Identity, root)
+
+            leftFingerCursor = GltfModelEntity.create(session, loaded.fingerCursor, Pose.Identity, root).also {
+                it.setEnabled(false)
+            }
+            rightFingerCursor = GltfModelEntity.create(session, loaded.fingerCursor, Pose.Identity, root).also {
+                it.setEnabled(false)
+            }
+
+            toneGenerator = runCatching {
+                ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55)
+            }.getOrNull()
+
+            applyEnvironmentMode()
+            tryConfigureTracking()
+            spawnUtilityOrbs()
             startObservingApps()
         } catch (t: Throwable) {
             Log.e(TAG, "setupSpatialScene failed", t)
-            setStatus("XR scene init error: ${t.message}")
+        }
+    }
+
+    private suspend fun loadAllModels(): LoadedModels = withContext(Dispatchers.IO) {
+        suspend fun load(assetPath: String): GltfModel {
+            val bytes = activity.assets.open(assetPath).use { it.readBytes() }
+            return GltfModel.create(session, bytes, assetPath)
+        }
+        LoadedModels(
+            cyan = load(ASSET_ORB_CYAN),
+            emerald = load(ASSET_ORB_EMERALD),
+            violet = load(ASSET_ORB_VIOLET),
+            amber = load(ASSET_ORB_AMBER),
+            fingerCursor = load(ASSET_FINGER_CURSOR),
+            vrDome = load(ASSET_VR_DOME),
+            cage = load(ASSET_CONSTELLATION_CAGE),
+        )
+    }
+
+    private fun applyEnvironmentMode() {
+        val loaded = models ?: return
+        runCatching {
+            if (vrModeEnabled) {
+                session.scene.spatialEnvironment.preferredSpatialEnvironment =
+                    SpatialEnvironment.SpatialEnvironmentPreference(
+                        imageBasedLightingAsset = null,
+                        geometry = loaded.vrDome,
+                    )
+                session.scene.spatialEnvironment.preferredPassthroughOpacity = 0.0f
+                Log.i(TAG, "Entered full stereo VR cosmic dome mode (passthrough=0.0)")
+            } else {
+                session.scene.spatialEnvironment.preferredSpatialEnvironment = null
+                session.scene.spatialEnvironment.preferredPassthroughOpacity = 1.0f
+                Log.i(TAG, "Entered MR passthrough mode (passthrough=1.0)")
+            }
+        }.onFailure {
+            Log.w(TAG, "SpatialEnvironment preference unavailable", it)
+        }
+        updateUtilityLabels()
+    }
+
+    private fun tryConfigureTracking() {
+        val handGranted = ContextCompat.checkSelfPermission(
+            activity,
+            MainActivity.PERMISSION_HAND_TRACKING,
+        ) == PackageManager.PERMISSION_GRANTED
+        val headGranted = ContextCompat.checkSelfPermission(
+            activity,
+            MainActivity.PERMISSION_HEAD_TRACKING,
+        ) == PackageManager.PERMISSION_GRANTED
+
+        var configuredHands = false
+        var configuredDevice = false
+
+        if (handGranted) {
+            runCatching {
+                val res = session.configure(
+                    session.config.copy(
+                        handTracking = HandTrackingMode.BOTH,
+                        deviceTracking = DeviceTrackingMode.SPATIAL_LAST_KNOWN,
+                    ),
+                )
+                if (res is SessionConfigureSuccess) {
+                    configuredHands = true
+                    configuredDevice = true
+                    Log.i(TAG, "Configured HandTrackingMode.BOTH + DeviceTrackingMode.SPATIAL_LAST_KNOWN")
+                } else {
+                    Log.w(TAG, "Combined tracking config returned $res; falling back to HandTrackingMode.BOTH")
+                }
+            }.onFailure {
+                Log.w(TAG, "Combined tracking config failed; falling back to HandTrackingMode.BOTH", it)
+            }
+
+            if (!configuredHands) {
+                runCatching {
+                    val res = session.configure(session.config.copy(handTracking = HandTrackingMode.BOTH))
+                    if (res is SessionConfigureSuccess) {
+                        configuredHands = true
+                        Log.i(TAG, "Configured HandTrackingMode.BOTH")
+                    } else {
+                        Log.w(TAG, "HandTrackingMode.BOTH configure result: $res")
+                    }
+                }.onFailure {
+                    Log.w(TAG, "Hand tracking unavailable on this runtime", it)
+                }
+            }
+        } else {
+            Log.i(TAG, "HAND_TRACKING permission not granted yet; ray/click launch remains active")
+        }
+
+        if (!configuredDevice && headGranted) {
+            runCatching {
+                val res = session.configure(session.config.copy(deviceTracking = DeviceTrackingMode.SPATIAL_LAST_KNOWN))
+                configuredDevice = res is SessionConfigureSuccess
+                Log.i(TAG, "DeviceTrackingMode.SPATIAL_LAST_KNOWN configure result: $res")
+            }.onFailure {
+                Log.w(TAG, "Device tracking unavailable on this runtime", it)
+            }
+        }
+
+        if (configuredDevice || headGranted) {
+            observeHeadPoseForInitialCenter()
+        }
+        if (configuredHands) {
+            observeHand(Hand.left(session), isLeft = true)
+            observeHand(Hand.right(session), isLeft = false)
+        }
+    }
+
+    private fun observeHeadPoseForInitialCenter() {
+        val job = scope.launch {
+            runCatching {
+                val arDevice = ArDevice.getInstance(session)
+                activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    arDevice.state.collect { state ->
+                        if (disposed || hasAutoCentered || state.trackingState != TrackingState.TRACKING) {
+                            return@collect
+                        }
+                        if (recenterToHeadPose(state.devicePose)) {
+                            hasAutoCentered = true
+                            Log.i(TAG, "Auto-centered 360 VR dome around user head pose")
+                        }
+                    }
+                }
+            }.onFailure {
+                Log.w(TAG, "ArDevice head centering unavailable", it)
+            }
+        }
+        trackingJobs.add(job)
+    }
+
+    fun recenterToHead() {
+        runCatching {
+            val arDevice = ArDevice.getInstance(session)
+            val state = arDevice.state.value
+            if (state.trackingState == TrackingState.TRACKING && recenterToHeadPose(state.devicePose)) {
+                playConfirmTone()
+                Log.i(TAG, "Recentered 360 VR dome to current head pose")
+            } else {
+                rootEntity?.setPose(Pose.Identity, Space.PARENT)
+                Log.i(TAG, "Recentered 360 VR dome to ActivitySpace origin (head pose unavailable)")
+            }
+        }.onFailure {
+            rootEntity?.setPose(Pose.Identity, Space.PARENT)
+            Log.w(TAG, "Recenter fallback to origin", it)
+        }
+    }
+
+    private fun recenterToHeadPose(devicePoseInPerception: Pose): Boolean {
+        val root = rootEntity ?: return false
+        return runCatching {
+            val headInActivity = session.scene.perceptionSpace.transformPoseTo(
+                devicePoseInPerception,
+                session.scene.activitySpace,
+            )
+            // Extract horizontal yaw only so the geodesic sphere stays level with gravity.
+            val q = headInActivity.rotation
+            val fx = 2f * (q.x * q.z + q.w * q.y) * -1f
+            val fz = (1f - 2f * (q.x * q.x + q.y * q.y)) * -1f
+            val yawRad = atan2(-fx, -fz)
+            val halfYaw = yawRad * 0.5f
+            val yawOnly = Quaternion(0f, sin(halfYaw), 0f, cos(halfYaw))
+            root.setPose(Pose(headInActivity.translation, yawOnly), Space.PARENT)
+            true
+        }.getOrElse {
+            Log.w(TAG, "transformPoseTo failed during recenter", it)
+            false
         }
     }
 
@@ -201,17 +404,16 @@ class HolographicLauncherScene(
                 if (disposed) return@collect
                 latestApps = apps
                 latestOpenPackages = openPkgs
-                rebuildBubbles()
+                rebuildAppOrbs()
             }
         }
     }
 
-    private fun rebuildBubbles(force: Boolean = false) {
+    private fun rebuildAppOrbs(force: Boolean = false) {
         val root = rootEntity ?: return
-        val idleModel = idleOrbModel ?: return
-        val activeModel = activeOrbModel ?: return
+        val loaded = models ?: return
 
-        val sorted = when (sortOrder) {
+        val baseSorted = when (sortOrder) {
             SortOrder.ALPHABETICAL -> latestApps.sortedBy { it.label.lowercase() }
             SortOrder.RECENT -> latestApps.sortedWith(
                 compareByDescending<InstalledApp> { it.lastUsedMs }
@@ -219,163 +421,216 @@ class HolographicLauncherScene(
             )
         }
 
-        pageCount = ConstellationLayout.pageCount(sorted.size)
+        // Open/running apps sit front-and-center around 0 deg azimuth while filling all 360 deg.
+        val openList = baseSorted.filter { it.packageName in latestOpenPackages }
+        val closedList = baseSorted.filter { it.packageName !in latestOpenPackages }
+        val ordered = openList + closedList
+
+        pageCount = ConstellationLayout.pageCount(ordered.size)
         val safePage = currentPage.coerceIn(0, pageCount - 1)
         currentPage = safePage
-
-        val openApps = sorted
-            .filter { it.packageName in latestOpenPackages }
-            .take(ConstellationLayout.HALO_MAX_ITEMS)
-        val pageItems = ConstellationLayout.pageSlice(sorted, safePage)
+        val pageItems = ConstellationLayout.pageSlice(ordered, safePage)
 
         val signature = buildString {
             append(safePage).append('|').append(pageCount).append('|').append(sortOrder.name).append('|')
-            openApps.forEach { append(it.packageName).append(',') }
-            append('|')
-            pageItems.forEach { append(it.packageName).append(',') }
+            pageItems.forEach {
+                append(it.packageName)
+                append(if (it.packageName in latestOpenPackages) '*' else '.')
+                append(',')
+            }
         }
-        updateControlPill()
+        updateUtilityLabels()
         if (!force && signature == lastRenderedSignature) {
             return
         }
         lastRenderedSignature = signature
 
-        clearBubbles()
+        clearNodes(appNodes)
 
-        // Top halo arc for currently open/active apps.
-        val haloSlots = ConstellationLayout.activeHaloSlots(openApps.size)
-        openApps.forEachIndexed { idx, app ->
-            spawnBubbleNode(
-                root = root,
-                app = app,
-                slot = haloSlots[idx],
-                isOpen = true,
-                orbModel = activeModel,
-            )
-        }
-
-        // Main 3x6 spherical constellation.
-        val mainSlots = ConstellationLayout.mainGridSlots(pageItems.size)
+        val slots = ConstellationLayout.surroundSlots(pageItems.size)
         pageItems.forEachIndexed { idx, app ->
             val isOpen = app.packageName in latestOpenPackages
-            spawnBubbleNode(
+            val (model, accentColor) = if (isOpen) {
+                loaded.emerald to Color.parseColor("#FF3CE6B8")
+            } else {
+                when (idx % 3) {
+                    0 -> loaded.cyan to Color.parseColor("#FF4EC9FF")
+                    1 -> loaded.violet to Color.parseColor("#FFC084FF")
+                    else -> loaded.amber to Color.parseColor("#FFFFB84D")
+                }
+            }
+            val node = spawnOrbNode(
                 root = root,
-                app = app,
-                slot = mainSlots[idx],
+                id = app.packageName,
+                label = app.label,
+                badgeText = app.label.take(1).uppercase(),
+                slot = slots[idx],
+                model = model,
+                accentColor = accentColor,
                 isOpen = isOpen,
-                orbModel = if (isOpen) activeModel else idleModel,
+                onTrigger = {
+                    playConfirmTone()
+                    onLaunchApp(app.packageName)
+                },
             )
+            loadAppIconAsync(app.packageName, node.faceView)
+            appNodes.add(node)
         }
 
         Log.i(
             TAG,
-            "Spawned ${activeNodes.size} holographic orbs (halo=${openApps.size}, grid=${pageItems.size}, page=${safePage + 1}/$pageCount)",
+            "Spawned ${appNodes.size} 360-degree VR app orbs (open=${openList.size}, layer=${safePage + 1}/$pageCount) + ${utilityNodes.size} utility orbs",
         )
     }
 
-    private fun spawnBubbleNode(
+    private fun spawnUtilityOrbs() {
+        val root = rootEntity ?: return
+        val loaded = models ?: return
+        clearNodes(utilityNodes)
+
+        val slots = ConstellationLayout.utilityOrbSlots(4)
+        val amber = Color.parseColor("#FFFFB84D")
+
+        val specs = listOf(
+            Triple("util_vr_mr", if (vrModeEnabled) "VR" else "MR", "◉") to {
+                vrModeEnabled = !vrModeEnabled
+                applyEnvironmentMode()
+                playConfirmTone()
+            },
+            Triple("util_recenter", "Recenter", "◎") to {
+                recenterToHead()
+            },
+            Triple("util_layer", "Layer ${currentPage + 1}/$pageCount", "⇄") to {
+                if (pageCount > 1) {
+                    currentPage = (currentPage + 1) % pageCount
+                    rebuildAppOrbs()
+                    playConfirmTone()
+                }
+            },
+            Triple("util_sort", if (sortOrder == SortOrder.ALPHABETICAL) "A–Z" else "Recent", "⇅") to {
+                sortOrder = if (sortOrder == SortOrder.ALPHABETICAL) SortOrder.RECENT else SortOrder.ALPHABETICAL
+                rebuildAppOrbs()
+                playConfirmTone()
+            },
+        )
+
+        specs.forEachIndexed { idx, (meta, action) ->
+            val node = spawnOrbNode(
+                root = root,
+                id = meta.first,
+                label = meta.second,
+                badgeText = meta.third,
+                slot = slots[idx],
+                model = loaded.amber,
+                accentColor = amber,
+                isOpen = false,
+                onTrigger = action,
+            )
+            utilityNodes.add(node)
+        }
+    }
+
+    private fun updateUtilityLabels() {
+        utilityNodes.forEach { node ->
+            when (node.id) {
+                "util_vr_mr" -> node.faceView.updateText(
+                    if (vrModeEnabled) "VR" else "MR",
+                    if (vrModeEnabled) "◉" else "◎",
+                )
+                "util_layer" -> node.faceView.updateText("Layer ${currentPage + 1}/$pageCount", "⇄")
+                "util_sort" -> node.faceView.updateText(
+                    if (sortOrder == SortOrder.ALPHABETICAL) "A–Z" else "Recent",
+                    "⇅",
+                )
+            }
+        }
+    }
+
+    private fun spawnOrbNode(
         root: Entity,
-        app: InstalledApp,
+        id: String,
+        label: String,
+        badgeText: String,
         slot: ConstellationSlot,
+        model: GltfModel,
+        accentColor: Int,
         isOpen: Boolean,
-        orbModel: GltfModel,
-    ) {
+        onTrigger: () -> Unit,
+    ): OrbNode {
         val homePose = slot.pose.toXrPose()
+        val homePos = slot.pose.position
+        val outwardDir = homePos.normalized()
+
         val anchor = Entity.create(
             session = session,
-            name = "bubble_${app.packageName}_${if (slot.isActiveHalo) "halo" else "grid"}",
+            name = "orb_$id",
             pose = homePose,
             parent = root,
         )
 
-        // Single GLTF orb entity per bubble to halve SceneCore entity + component overhead.
-        val orbEntity = GltfModelEntity.create(session, orbModel, Pose.Identity, anchor)
+        val orbEntity = GltfModelEntity.create(session, model, Pose.Identity, anchor)
 
-        val faceView = BubbleFaceView(activity, app, isOpen)
-        loadAppIconAsync(app.packageName, faceView)
+        val faceView = BubbleFaceView(
+            context = activity,
+            label = label,
+            badgeText = badgeText,
+            accentColor = accentColor,
+            isOpen = isOpen,
+            onClick = onTrigger,
+        )
 
+        // Seated inside the r=0.064m crystal sphere right at its center (+2mm forward)
+        // so ray, panel click, GLB mesh, and bare-hand poke sphere all coincide.
         val facePanel = PanelEntity.create(
             session = session,
             view = faceView,
             dimensions = FloatSize2d(BUBBLE_FACE_SIZE_M, BUBBLE_FACE_SIZE_M),
-            name = "face_${app.packageName}",
+            name = "face_$id",
             pose = Pose(Vector3(0f, 0f, BUBBLE_FACE_Z_OFFSET_M), Quaternion.Identity),
             parent = anchor,
         )
         runCatching { facePanel.cornerRadius = BUBBLE_FACE_SIZE_M * 0.5f }
 
-        val detector = GrabLaunchDetector()
-        val node = BubbleNode(
-            packageName = app.packageName,
+        val node = OrbNode(
+            id = id,
+            label = label,
+            homePos = homePos,
             homePose = homePose,
+            outwardDir = outwardDir,
             anchor = anchor,
             orbEntity = orbEntity,
             facePanel = facePanel,
             faceView = faceView,
-            detector = detector,
+            detector = PokeLaunchDetector(),
+            accentColor = accentColor,
+            onTrigger = onTrigger,
         )
 
-        // Hover highlight & quick pinch-tap on the 3D orb.
         val interactable = InteractableComponent.create(session, mainExecutor) { event ->
-            handleOrbInputEvent(node, app, event)
+            handleRayInputEvent(node, event)
         }
         orbEntity.addComponent(interactable)
 
-        // Physical reach-out-and-grab drag using custom movable listener.
-        val moveListener = object : EntityMoveListener {
-            override fun onMoveStart(
-                entity: Entity,
-                initialInputRay: Ray,
-                initialPose: Pose,
-                initialScale: Float,
-                initialParent: Entity,
-            ) {
-                val tr = node.detector.onGrabStart(node.homePose.translation.toVec3(), SystemClock.uptimeMillis())
-                applyVisualState(node, tr.state)
-                setStatus("Pull ${app.label} closer to launch")
-            }
+        return node
+    }
 
-            override fun onMoveUpdate(
-                entity: Entity,
-                currentInputRay: Ray,
-                currentPose: Pose,
-                currentScale: Float,
-            ) {
-                node.anchor.setPose(currentPose, Space.PARENT)
-                val tr = node.detector.onMove(currentPose.translation.toVec3())
-                applyVisualState(node, tr.state)
-                if (tr.state == BubbleGrabState.ARMED_TO_LAUNCH) {
-                    setStatus("Release to launch ${app.label}")
+    private fun handleRayInputEvent(node: OrbNode, event: InputEvent) {
+        when (event.action) {
+            InputEvent.Action.HOVER_ENTER -> {
+                node.hoveredByRay = true
+                applyVisualState(node, PokeState.PROXIMITY, 0f)
+            }
+            InputEvent.Action.HOVER_EXIT -> {
+                node.hoveredByRay = false
+                if (node.detector.state == PokeState.IDLE) {
+                    applyVisualState(node, PokeState.IDLE, 0f)
                 }
             }
-
-            override fun onMoveEnd(
-                entity: Entity,
-                finalInputRay: Ray,
-                finalPose: Pose,
-                finalScale: Float,
-                updatedParent: Entity?,
-            ) {
-                val tr = node.detector.onRelease(finalPose.translation.toVec3(), SystemClock.uptimeMillis())
-                node.anchor.setPose(node.homePose, Space.PARENT)
-                applyVisualState(node, BubbleGrabState.IDLE)
-                if (tr.shouldLaunch) {
-                    setStatus("Launching ${app.label}…")
-                    onLaunchApp(app.packageName)
-                } else {
-                    setStatus("Reach out & grab an orb to launch")
-                }
+            InputEvent.Action.UP -> {
+                node.onTrigger()
             }
+            else -> {}
         }
-        val movable = MovableComponent.createCustomMovable(
-            session = session,
-            scaleInZ = false,
-            executor = mainExecutor,
-            entityMoveListener = moveListener,
-        )
-        anchor.addComponent(movable)
-
-        activeNodes.add(node)
     }
 
     private fun loadAppIconAsync(packageName: String, faceView: BubbleFaceView) {
@@ -395,254 +650,150 @@ class HolographicLauncherScene(
         }
     }
 
-    private fun handleOrbInputEvent(node: BubbleNode, app: InstalledApp, event: InputEvent) {
-        when (event.action) {
-            InputEvent.Action.HOVER_ENTER -> {
-                val tr = node.detector.onHoverEnter()
-                applyVisualState(node, tr.state)
-            }
-            InputEvent.Action.HOVER_EXIT -> {
-                val tr = node.detector.onHoverExit()
-                applyVisualState(node, tr.state)
-            }
-            InputEvent.Action.DOWN -> {
-                val pos = node.anchor.getPose(Space.PARENT).translation.toVec3()
-                val tr = node.detector.onGrabStart(pos, SystemClock.uptimeMillis())
-                applyVisualState(node, tr.state)
-            }
-            InputEvent.Action.UP -> {
-                val pos = node.anchor.getPose(Space.PARENT).translation.toVec3()
-                val tr = node.detector.onRelease(pos, SystemClock.uptimeMillis())
-                node.anchor.setPose(node.homePose, Space.PARENT)
-                applyVisualState(node, BubbleGrabState.IDLE)
-                if (tr.shouldLaunch) {
-                    setStatus("Launching ${app.label}…")
-                    onLaunchApp(app.packageName)
-                }
-            }
-            InputEvent.Action.CANCEL -> {
-                node.detector.reset()
-                node.anchor.setPose(node.homePose, Space.PARENT)
-                applyVisualState(node, BubbleGrabState.IDLE)
-            }
-            else -> {}
-        }
-    }
-
-    private fun applyVisualState(node: BubbleNode, state: BubbleGrabState) {
-        if (node.lastState == state) return
-        node.lastState = state
-        node.faceView.updateVisualState(state)
-        val targetScale = when (state) {
-            BubbleGrabState.IDLE -> 1.0f
-            BubbleGrabState.HOVERED -> 1.12f
-            BubbleGrabState.GRABBED -> 1.16f
-            BubbleGrabState.ARMED_TO_LAUNCH -> 1.28f
-        }
-        node.anchor.setScale(targetScale, Space.PARENT)
-    }
-
-    private fun spawnControlPill(root: Entity) {
-        val pillPose = ConstellationLayout.controlPillPose().toXrPose()
-        val pillView = ControlPillView(
-            context = activity,
-            onPrevPage = {
-                if (currentPage > 0) {
-                    currentPage -= 1
-                    rebuildBubbles()
-                }
-            },
-            onNextPage = {
-                if (currentPage < pageCount - 1) {
-                    currentPage += 1
-                    rebuildBubbles()
-                }
-            },
-            onToggleSort = {
-                sortOrder = if (sortOrder == SortOrder.ALPHABETICAL) {
-                    SortOrder.RECENT
-                } else {
-                    SortOrder.ALPHABETICAL
-                }
-                rebuildBubbles()
-            },
-            onRefresh = {
-                setStatus("Refreshing holographic orbs…")
-                onRefreshApps()
-            },
-            onOpenAccessibility = onOpenAccessibilitySettings,
-            onOpenUsage = onOpenUsageSettings,
-        )
-        controlPillView = pillView
-        updateControlPill()
-
-        controlPillEntity = PanelEntity.create(
-            session = session,
-            view = pillView,
-            pixelDimensions = IntSize2d(780, 128),
-            name = "AuraHoloControlPill",
-            pose = pillPose,
-            parent = root,
-        ).also {
-            runCatching { it.cornerRadius = 0.04f }
-        }
-    }
-
-    private fun setStatus(message: String) {
-        if (statusMessage == message) return
-        statusMessage = message
-        updateControlPill()
-    }
-
-    private fun updateControlPill() {
-        controlPillView?.update(
-            page = currentPage,
-            pageCount = pageCount,
-            sortOrder = sortOrder,
-            statusMessage = statusMessage,
-            handTrackingActive = handTrackingActive,
-        )
-    }
-
-    private fun tryEnableHandTracking() {
-        val granted = ContextCompat.checkSelfPermission(
-            activity,
-            MainActivity.PERMISSION_HAND_TRACKING,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-            Log.i(TAG, "HAND_TRACKING permission not granted yet; ray/pinch components still active")
-            return
-        }
-        runCatching {
-            val result = session.configure(session.config.copy(handTracking = HandTrackingMode.BOTH))
-            if (result is SessionConfigureSuccess) {
-                handTrackingActive = true
-                updateControlPill()
-                Log.i(TAG, "Enabled ARCore HandTrackingMode.BOTH for direct-reach proximity")
-                observeHand(Hand.left(session), "left")
-                observeHand(Hand.right(session), "right")
-            } else {
-                Log.w(TAG, "HandTrackingMode.BOTH configure result: $result")
-            }
-        }.onFailure {
-            Log.w(TAG, "Hand tracking unavailable on this runtime", it)
-        }
-    }
-
-    private fun observeHand(hand: Hand?, side: String) {
+    private fun observeHand(hand: Hand?, isLeft: Boolean) {
         if (hand == null) return
+        val cursor = if (isLeft) leftFingerCursor else rightFingerCursor
         val job = scope.launch {
             activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                var activeNode: BubbleNode? = null
-                var hoveredNode: BubbleNode? = null
-                var isPinching = false
-
                 hand.state.collect { state ->
-                    if (disposed || state.trackingState != TrackingState.TRACKING) {
-                        activeNode?.let {
-                            it.detector.reset()
-                            it.anchor.setPose(it.homePose, Space.PARENT)
-                            applyVisualState(it, BubbleGrabState.IDLE)
-                        }
-                        hoveredNode?.let {
-                            if (it.detector.state == BubbleGrabState.HOVERED) {
-                                applyVisualState(it, it.detector.onHoverExit().state)
-                            }
-                        }
-                        activeNode = null
-                        hoveredNode = null
-                        isPinching = false
+                    val root = rootEntity
+                    if (disposed || root == null || state.trackingState != TrackingState.TRACKING) {
+                        cursor?.setEnabled(false)
+                        if (isLeft) leftTipInRoot = null else rightTipInRoot = null
+                        evaluatePokeTargets()
                         return@collect
                     }
 
-                    val joints = state.handJoints
-                    val indexPose = joints[HandJointType.INDEX_TIP] ?: return@collect
-                    val thumbPose = joints[HandJointType.THUMB_TIP] ?: return@collect
-                    val indexVec = indexPose.translation.toVec3()
-                    val thumbVec = thumbPose.translation.toVec3()
-                    val pinchDist = indexVec.distanceTo(thumbVec)
-                    val pinchMid = Vec3(
-                        (indexVec.x + thumbVec.x) * 0.5f,
-                        (indexVec.y + thumbVec.y) * 0.5f,
-                        (indexVec.z + thumbVec.z) * 0.5f,
-                    )
-
-                    val held = activeNode
-                    if (held != null && isPinching) {
-                        if (pinchDist > PINCH_OPEN_M) {
-                            val tr = held.detector.onRelease(pinchMid, SystemClock.uptimeMillis())
-                            held.anchor.setPose(held.homePose, Space.PARENT)
-                            applyVisualState(held, BubbleGrabState.IDLE)
-                            isPinching = false
-                            activeNode = null
-                            if (tr.shouldLaunch) {
-                                Log.i(TAG, "Bare-hand ($side) grab launched ${held.packageName}")
-                                onLaunchApp(held.packageName)
-                            }
-                        } else {
-                            held.anchor.setPose(Pose(pinchMid.toXrVector3(), held.homePose.rotation), Space.PARENT)
-                            val tr = held.detector.onMove(pinchMid)
-                            applyVisualState(held, tr.state)
-                        }
+                    val tipPose = state.handJoints[HandJointType.INDEX_TIP]
+                    if (tipPose == null) {
+                        cursor?.setEnabled(false)
+                        if (isLeft) leftTipInRoot = null else rightTipInRoot = null
+                        evaluatePokeTargets()
                         return@collect
                     }
 
-                    // Proximity hover check when reaching bare hand near an orb.
-                    val nearest = activeNodes.minByOrNull {
-                        it.homePose.translation.toVec3().distanceTo(pinchMid)
-                    } ?: return@collect
-                    val dist = nearest.homePose.translation.toVec3().distanceTo(pinchMid)
-                    if (dist <= HAND_PROXIMITY_M) {
-                        if (hoveredNode != null && hoveredNode !== nearest && hoveredNode?.detector?.state == BubbleGrabState.HOVERED) {
-                            hoveredNode?.let { applyVisualState(it, it.detector.onHoverExit().state) }
-                        }
-                        if (pinchDist < PINCH_CLOSE_M && !isPinching) {
-                            isPinching = true
-                            activeNode = nearest
-                            hoveredNode = null
-                            val tr = nearest.detector.onGrabStart(nearest.homePose.translation.toVec3(), SystemClock.uptimeMillis())
-                            applyVisualState(nearest, tr.state)
-                        } else if (nearest.detector.state == BubbleGrabState.IDLE) {
-                            hoveredNode = nearest
-                            applyVisualState(nearest, nearest.detector.onHoverEnter().state)
-                        }
-                    } else {
-                        if (hoveredNode?.detector?.state == BubbleGrabState.HOVERED) {
-                            hoveredNode?.let { applyVisualState(it, it.detector.onHoverExit().state) }
-                            hoveredNode = null
-                        }
+                    // CRITICAL FIX: transform INDEX_TIP from PerceptionSpace into rootEntity space!
+                    val tipInRootXr = runCatching {
+                        session.scene.perceptionSpace.transformPositionTo(tipPose.translation, root)
+                    }.getOrNull()
+                    if (tipInRootXr == null) {
+                        cursor?.setEnabled(false)
+                        if (isLeft) leftTipInRoot = null else rightTipInRoot = null
+                        evaluatePokeTargets()
+                        return@collect
                     }
+
+                    cursor?.setEnabled(true)
+                    cursor?.setPose(Pose(tipInRootXr, Quaternion.Identity), Space.PARENT)
+
+                    val tipVec = tipInRootXr.toVec3()
+                    if (isLeft) leftTipInRoot = tipVec else rightTipInRoot = tipVec
+                    evaluatePokeTargets()
                 }
             }
         }
-        handJobs.add(job)
+        trackingJobs.add(job)
     }
 
-    private fun clearBubbles() {
-        for (node in activeNodes) {
+    private fun evaluatePokeTargets() {
+        val left = leftTipInRoot
+        val right = rightTipInRoot
+        val nowMs = SystemClock.uptimeMillis()
+
+        val allNodes = ArrayList<OrbNode>(appNodes.size + utilityNodes.size)
+        allNodes.addAll(appNodes)
+        allNodes.addAll(utilityNodes)
+
+        for (node in allNodes) {
+            val minDist = when {
+                left != null && right != null -> minOf(left.distanceTo(node.homePos), right.distanceTo(node.homePos))
+                left != null -> left.distanceTo(node.homePos)
+                right != null -> right.distanceTo(node.homePos)
+                else -> Float.MAX_VALUE
+            }
+
+            val update = if (minDist < Float.MAX_VALUE) {
+                node.detector.update(minDist, nowMs)
+            } else {
+                node.detector.reset()
+            }
+
+            val effectiveState = if (update.state == PokeState.IDLE && node.hoveredByRay) {
+                PokeState.PROXIMITY
+            } else {
+                update.state
+            }
+            applyVisualState(node, effectiveState, update.pressDepth01)
+
+            if (update.shouldLaunch) {
+                Log.i(TAG, "Poke launched ${node.id} (dist=${"%.3f".format(minDist)}m)")
+                node.onTrigger()
+            }
+        }
+    }
+
+    private fun applyVisualState(node: OrbNode, state: PokeState, pressDepth01: Float) {
+        val depthChanged = kotlin.math.abs(node.lastDepth - pressDepth01) >= 0.04f
+        if (node.lastState == state && !depthChanged) return
+        node.lastState = state
+        node.lastDepth = pressDepth01
+
+        node.faceView.updateVisualState(state)
+
+        val targetScale = when (state) {
+            PokeState.IDLE -> 1.0f
+            PokeState.PROXIMITY -> 1.15f
+            PokeState.POKING -> 1.28f
+        }
+        node.anchor.setScale(targetScale, Space.PARENT)
+
+        // Tactile radial push-back away from user when poking into the orb.
+        val pushM = if (state == PokeState.POKING) pressDepth01 * POKE_PUSH_MAX_M else 0f
+        if (pushM > 0.0005f) {
+            val pushedPos = node.homePos + node.outwardDir * pushM
+            node.anchor.setPose(Pose(pushedPos.toXrVector3(), node.homePose.rotation), Space.PARENT)
+        } else {
+            node.anchor.setPose(node.homePose, Space.PARENT)
+        }
+    }
+
+    private fun playConfirmTone() {
+        runCatching {
+            toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 45)
+        }
+    }
+
+    private fun clearNodes(list: MutableList<OrbNode>) {
+        for (node in list) {
             runCatching { node.facePanel.parent = null }
             runCatching { node.orbEntity.parent = null }
             runCatching { node.anchor.parent = null }
         }
-        activeNodes.clear()
+        list.clear()
     }
 
     fun refresh() {
-        rebuildBubbles(force = true)
+        rebuildAppOrbs(force = true)
     }
 
     fun dispose() {
         disposed = true
         observeJob?.cancel()
         observeJob = null
-        handJobs.forEach { it.cancel() }
-        handJobs.clear()
-        clearBubbles()
-        runCatching { controlPillEntity?.parent = null }
-        controlPillEntity = null
-        controlPillView = null
+        trackingJobs.forEach { it.cancel() }
+        trackingJobs.clear()
+        clearNodes(appNodes)
+        clearNodes(utilityNodes)
+        runCatching { leftFingerCursor?.parent = null }
+        runCatching { rightFingerCursor?.parent = null }
+        runCatching { cageEntity?.parent = null }
         runCatching { rootEntity?.parent = null }
+        leftFingerCursor = null
+        rightFingerCursor = null
+        cageEntity = null
         rootEntity = null
+        runCatching { toneGenerator?.release() }
+        toneGenerator = null
     }
 
     private fun SpatialPose.toXrPose(): Pose = Pose(
@@ -655,203 +806,102 @@ class HolographicLauncherScene(
 }
 
 /**
- * Lightweight native-View circular glass badge for an app orb face.
+ * Lightweight native-View circular face seated inside each r=0.064m crystal orb.
  */
 private class BubbleFaceView(
     context: Context,
-    private val app: InstalledApp,
+    private val label: String,
+    badgeText: String,
+    private val accentColor: Int,
     private val isOpen: Boolean,
+    onClick: () -> Unit,
 ) : LinearLayout(context) {
 
-    private val ringDrawable = GradientDrawable().apply {
+    private val bgDrawable = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
-        setColor(Color.argb(0x88, 0x10, 0x1C, 0x30))
-        setStroke(4, if (isOpen) Color.parseColor("#FF3CE6B8") else Color.parseColor("#AA66B8FF"))
+        setColor(Color.argb(0x70, 0x08, 0x12, 0x24))
+        setStroke(dp(2), accentColor)
     }
     private val iconView: ImageView
-    private val fallbackInitial: TextView
+    private val fallbackBadge: TextView
     private val labelView: TextView
 
     init {
         orientation = VERTICAL
         gravity = Gravity.CENTER
-        background = ringDrawable
-        val pad = dp(12)
+        background = bgDrawable
+        val pad = dp(8)
         setPadding(pad, pad, pad, pad)
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClick() }
 
-        val iconSize = dp(72)
+        val iconSize = dp(60)
         iconView = ImageView(context).apply {
             layoutParams = LayoutParams(iconSize, iconSize)
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = GONE
         }
-        fallbackInitial = TextView(context).apply {
+        fallbackBadge = TextView(context).apply {
             layoutParams = LayoutParams(iconSize, iconSize)
             gravity = Gravity.CENTER
-            text = app.label.take(1).uppercase()
+            text = badgeText
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
             typeface = Typeface.DEFAULT_BOLD
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(0x66, 0x3B, 0x82, 0xF6))
+                setColor(Color.argb(0x55, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)))
             }
         }
         labelView = TextView(context).apply {
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
+                topMargin = dp(4)
             }
             gravity = Gravity.CENTER
-            text = app.label
+            text = label
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
 
         addView(iconView)
-        addView(fallbackInitial)
+        addView(fallbackBadge)
         addView(labelView)
     }
 
     fun setIcon(drawable: Drawable) {
         iconView.setImageDrawable(drawable)
         iconView.visibility = VISIBLE
-        fallbackInitial.visibility = GONE
+        fallbackBadge.visibility = GONE
     }
 
-    fun updateVisualState(state: BubbleGrabState) {
-        val ringColor = when {
-            state == BubbleGrabState.ARMED_TO_LAUNCH -> Color.parseColor("#FF3FFFD4")
-            state == BubbleGrabState.GRABBED -> Color.parseColor("#FF7BE8FF")
-            state == BubbleGrabState.HOVERED -> Color.parseColor("#FFA2D9FF")
-            isOpen -> Color.parseColor("#FF3CE6B8")
-            else -> Color.parseColor("#AA66B8FF")
-        }
-        val bgColor = when (state) {
-            BubbleGrabState.ARMED_TO_LAUNCH -> Color.argb(0xB8, 0x0E, 0x3D, 0x38)
-            BubbleGrabState.GRABBED -> Color.argb(0xAA, 0x16, 0x33, 0x4D)
-            BubbleGrabState.HOVERED -> Color.argb(0x9C, 0x14, 0x29, 0x42)
-            BubbleGrabState.IDLE -> Color.argb(0x88, 0x10, 0x1C, 0x30)
-        }
-        val strokePx = if (state == BubbleGrabState.ARMED_TO_LAUNCH) dp(4) else dp(2)
-        ringDrawable.setColor(bgColor)
-        ringDrawable.setStroke(strokePx, ringColor)
-
-        if (state == BubbleGrabState.ARMED_TO_LAUNCH) {
-            labelView.text = "Release!"
-            labelView.setTextColor(Color.parseColor("#FF5CFFE0"))
-        } else {
-            labelView.text = app.label
-            labelView.setTextColor(Color.WHITE)
-        }
+    fun updateText(newLabel: String, newBadge: String) {
+        labelView.text = newLabel
+        fallbackBadge.text = newBadge
     }
 
-    private fun dp(value: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
-}
-
-/**
- * Lightweight native-View dark glass lower control pill.
- */
-private class ControlPillView(
-    context: Context,
-    onPrevPage: () -> Unit,
-    onNextPage: () -> Unit,
-    onToggleSort: () -> Unit,
-    onRefresh: () -> Unit,
-    onOpenAccessibility: () -> Unit,
-    onOpenUsage: () -> Unit,
-) : LinearLayout(context) {
-
-    private val statusText: TextView
-    private val pageText: TextView
-    private val sortButton: TextView
-
-    init {
-        orientation = VERTICAL
-        gravity = Gravity.CENTER
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(36).toFloat()
-            setColor(Color.argb(0xCC, 0x0D, 0x16, 0x26))
-            setStroke(dp(2), Color.parseColor("#AA4EC9FF"))
-        }
-        setPadding(dp(20), dp(10), dp(20), dp(10))
-
-        statusText = TextView(context).apply {
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8)
+    fun updateVisualState(state: PokeState) {
+        when (state) {
+            PokeState.POKING -> {
+                bgDrawable.setColor(Color.argb(0xCC, 0x0C, 0x42, 0x44))
+                bgDrawable.setStroke(dp(4), Color.parseColor("#FF5CFFE0"))
+                labelView.setTextColor(Color.parseColor("#FF5CFFE0"))
             }
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#FFD6F1FF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        addView(statusText)
-
-        val row = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-        }
-
-        row.addView(makeButton("◀", onPrevPage))
-        pageText = TextView(context).apply {
-            layoutParams = LayoutParams(dp(64), LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(6)
-                marginEnd = dp(6)
+            PokeState.PROXIMITY -> {
+                bgDrawable.setColor(Color.argb(0xA0, 0x10, 0x26, 0x44))
+                bgDrawable.setStroke(dp(3), Color.WHITE)
+                labelView.setTextColor(Color.WHITE)
             }
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.DEFAULT_BOLD
-            text = "1 / 1"
-        }
-        row.addView(pageText)
-        row.addView(makeButton("▶", onNextPage))
-        sortButton = makeButton("A–Z", onToggleSort)
-        row.addView(sortButton)
-        row.addView(makeButton("↻", onRefresh))
-        row.addView(makeButton("2×Home", onOpenAccessibility))
-        row.addView(makeButton("Usage", onOpenUsage))
-
-        addView(row)
-    }
-
-    fun update(
-        page: Int,
-        pageCount: Int,
-        sortOrder: SortOrder,
-        statusMessage: String,
-        handTrackingActive: Boolean,
-    ) {
-        statusText.text = statusMessage + if (handTrackingActive) " • Hands On" else ""
-        pageText.text = "${page + 1} / $pageCount"
-        sortButton.text = if (sortOrder == SortOrder.ALPHABETICAL) "A–Z" else "Recent"
-    }
-
-    private fun makeButton(label: String, onClick: () -> Unit): TextView {
-        return TextView(context).apply {
-            text = label
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(20).toFloat()
-                setColor(Color.parseColor("#FF1E324F"))
-                setStroke(dp(1), Color.parseColor("#8864C8FF"))
+            PokeState.IDLE -> {
+                bgDrawable.setColor(
+                    if (isOpen) Color.argb(0x88, 0x09, 0x26, 0x24) else Color.argb(0x70, 0x08, 0x12, 0x24),
+                )
+                bgDrawable.setStroke(dp(2), accentColor)
+                labelView.setTextColor(Color.WHITE)
             }
-            setPadding(dp(14), dp(7), dp(14), dp(7))
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(5)
-                marginEnd = dp(5)
-            }
-            setOnClickListener { onClick() }
         }
     }
 

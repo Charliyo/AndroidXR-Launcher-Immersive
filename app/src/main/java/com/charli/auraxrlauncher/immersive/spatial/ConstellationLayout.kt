@@ -8,110 +8,178 @@ import kotlin.math.sqrt
 data class Vec3(val x: Float, val y: Float, val z: Float) {
     operator fun plus(other: Vec3): Vec3 = Vec3(x + other.x, y + other.y, z + other.z)
     operator fun minus(other: Vec3): Vec3 = Vec3(x - other.x, y - other.y, z - other.z)
+    operator fun times(scalar: Float): Vec3 = Vec3(x * scalar, y * scalar, z * scalar)
     fun length(): Float = sqrt(x * x + y * y + z * z)
     fun distanceTo(other: Vec3): Float = (this - other).length()
+    fun normalized(): Vec3 {
+        val len = length()
+        return if (len < 1e-6f) Vec3(0f, 0f, 0f) else Vec3(x / len, y / len, z / len)
+    }
+    fun dot(other: Vec3): Float = x * other.x + y * other.y + z * other.z
 }
 
-data class Quat(val x: Float, val y: Float, val z: Float, val w: Float)
+data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
+    /** Rotates vector [v] by this quaternion. */
+    fun rotate(v: Vec3): Vec3 {
+        val qx = x; val qy = y; val qz = z; val qw = w
+        val ix = qw * v.x + qy * v.z - qz * v.y
+        val iy = qw * v.y + qz * v.x - qx * v.z
+        val iz = qw * v.z + qx * v.y - qy * v.x
+        val iw = -qx * v.x - qy * v.y - qz * v.z
+        return Vec3(
+            ix * qw + iw * -qx + iy * -qz - iz * -qy,
+            iy * qw + iw * -qy + iz * -qx - ix * -qz,
+            iz * qw + iw * -qz + ix * -qy - iy * -qx,
+        )
+    }
+}
 
 data class SpatialPose(val position: Vec3, val rotation: Quat)
 
 data class ConstellationSlot(
     val indexInPage: Int,
-    val row: Int,
-    val col: Int,
-    val isActiveHalo: Boolean,
+    val ringIndex: Int,
+    val slotInRing: Int,
+    val azimuthDeg: Float,
+    val elevationDeg: Float,
+    val isUtilityOrb: Boolean,
     val pose: SpatialPose,
 )
 
 /**
- * Pure-Kotlin 3D spherical-arc layout for holographic app bubbles.
+ * Pure-Kotlin 360-degree room-scale geodesic bubble layout surrounding the user at arm's reach.
  *
  * Right-handed Android XR coordinates (origin at user head/reference):
- * - `-Z` is straight ahead
- * - `+X` is right
- * - `+Y` is up
+ * - `-Z` is straight ahead (`azimuthDeg = 0`)
+ * - `+X` is right (`azimuthDeg = +90`)
+ * - `+Z` is directly behind (`azimuthDeg = 180`)
+ * - `+Y` is up (`elevationDeg > 0`)
+ *
+ * Staggered latitude rings give 32 surrounding app bubbles per layer:
+ * - Equator (`0 deg`, `r = 0.72 m`): 12 orbs every `30 deg` (`0, 30, ..., 330`).
+ * - Upper (`+24 deg`, `r = 0.76 m`): 10 orbs every `36 deg`, staggered `+18 deg`.
+ * - Lower (`-22 deg`, `r = 0.76 m`): 10 orbs every `36 deg`, staggered `+18 deg`.
+ * Plus 4 pokeable 3D utility orbs (`VR/MR`, `Recenter`, `Layer`, `Sort`) at `-40 deg`, `r = 0.64 m`.
  */
 object ConstellationLayout {
-    const val MAIN_COLS = 6
-    const val MAIN_ROWS = 3
-    const val ITEMS_PER_PAGE = MAIN_COLS * MAIN_ROWS
+    const val EQUATOR_COUNT = 12
+    const val EQUATOR_RADIUS_M = 0.72f
+    const val EQUATOR_ELEV_DEG = 0f
 
-    const val MAIN_RADIUS_M = 1.05f
-    const val MAIN_MAX_AZIMUTH_DEG = 46f
-    const val MAIN_ELEV_BOTTOM_DEG = -16f
-    const val MAIN_ELEV_TOP_DEG = 14f
+    const val UPPER_COUNT = 10
+    const val UPPER_RADIUS_M = 0.76f
+    const val UPPER_ELEV_DEG = 24f
+    const val UPPER_STAGGER_DEG = 18f
 
-    const val HALO_MAX_ITEMS = 6
-    const val HALO_RADIUS_M = 0.94f
-    const val HALO_MAX_AZIMUTH_DEG = 34f
-    const val HALO_ELEV_DEG = 24f
+    const val LOWER_COUNT = 10
+    const val LOWER_RADIUS_M = 0.76f
+    const val LOWER_ELEV_DEG = -22f
+    const val LOWER_STAGGER_DEG = 18f
 
-    const val CONTROL_PILL_DISTANCE_M = 0.86f
-    const val CONTROL_PILL_ELEV_DEG = -28f
+    const val ITEMS_PER_PAGE = EQUATOR_COUNT + UPPER_COUNT + LOWER_COUNT // 32
 
-    fun mainGridSlots(count: Int): List<ConstellationSlot> {
+    const val UTILITY_RADIUS_M = 0.64f
+    const val UTILITY_ELEV_DEG = -40f
+    val UTILITY_AZIMUTHS_DEG = floatArrayOf(-39f, -13f, 13f, 39f)
+
+    /**
+     * Generates slots ordered front-first around `0 deg` azimuth, alternating outward
+     * left/right around the full 360-degree sphere so active/open apps always appear
+     * in front of gaze while all 360 degrees fill naturally.
+     */
+    fun surroundSlots(count: Int): List<ConstellationSlot> {
         val clamped = count.coerceIn(0, ITEMS_PER_PAGE)
         if (clamped == 0) return emptyList()
+
+        val orderedAzimuths = buildFrontFirstAzimuths()
         val slots = ArrayList<ConstellationSlot>(clamped)
         for (i in 0 until clamped) {
-            val row = i / MAIN_COLS
-            val col = i % MAIN_COLS
-            val rowItems = minOf(MAIN_COLS, clamped - row * MAIN_COLS)
-            val colFrac = if (rowItems <= 1) {
-                0f
-            } else {
-                (col.toFloat() / (rowItems - 1).toFloat()) * 2f - 1f
-            }
-            val azimuthDeg = colFrac * MAIN_MAX_AZIMUTH_DEG
-            val rowFrac = if (MAIN_ROWS <= 1) {
-                0.5f
-            } else {
-                1f - row.toFloat() / (MAIN_ROWS - 1).toFloat()
-            }
-            val elevDeg = MAIN_ELEV_BOTTOM_DEG + rowFrac * (MAIN_ELEV_TOP_DEG - MAIN_ELEV_BOTTOM_DEG)
+            val (ringIndex, slotInRing, radius, azDeg, elDeg) = orderedAzimuths[i]
             slots.add(
                 ConstellationSlot(
                     indexInPage = i,
-                    row = row,
-                    col = col,
-                    isActiveHalo = false,
-                    pose = sphericalPose(MAIN_RADIUS_M, azimuthDeg, elevDeg),
+                    ringIndex = ringIndex,
+                    slotInRing = slotInRing,
+                    azimuthDeg = azDeg,
+                    elevationDeg = elDeg,
+                    isUtilityOrb = false,
+                    pose = sphericalPose(radius, azDeg, elDeg),
                 ),
             )
         }
         return slots
     }
 
-    fun activeHaloSlots(count: Int): List<ConstellationSlot> {
-        val clamped = count.coerceIn(0, HALO_MAX_ITEMS)
-        if (clamped == 0) return emptyList()
+    /** Utility orbs arranged in a compact low-front arc (`-39, -13, +13, +39 deg` at `-40 deg`). */
+    fun utilityOrbSlots(count: Int = UTILITY_AZIMUTHS_DEG.size): List<ConstellationSlot> {
+        val clamped = count.coerceIn(0, UTILITY_AZIMUTHS_DEG.size)
         val slots = ArrayList<ConstellationSlot>(clamped)
         for (i in 0 until clamped) {
-            val frac = if (clamped <= 1) {
+            val az = if (clamped == UTILITY_AZIMUTHS_DEG.size) {
+                UTILITY_AZIMUTHS_DEG[i]
+            } else if (clamped == 1) {
                 0f
             } else {
-                (i.toFloat() / (clamped - 1).toFloat()) * 2f - 1f
+                val frac = (i.toFloat() / (clamped - 1).toFloat()) * 2f - 1f
+                frac * 39f
             }
-            val azimuthDeg = frac * HALO_MAX_AZIMUTH_DEG
             slots.add(
                 ConstellationSlot(
                     indexInPage = i,
-                    row = -1,
-                    col = i,
-                    isActiveHalo = true,
-                    pose = sphericalPose(HALO_RADIUS_M, azimuthDeg, HALO_ELEV_DEG),
+                    ringIndex = 3,
+                    slotInRing = i,
+                    azimuthDeg = az,
+                    elevationDeg = UTILITY_ELEV_DEG,
+                    isUtilityOrb = true,
+                    pose = sphericalPose(UTILITY_RADIUS_M, az, UTILITY_ELEV_DEG),
                 ),
             )
         }
         return slots
     }
 
-    fun controlPillPose(): SpatialPose = sphericalPose(
-        radius = CONTROL_PILL_DISTANCE_M,
-        azimuthDeg = 0f,
-        elevationDeg = CONTROL_PILL_ELEV_DEG,
+    private data class RingEntry(
+        val ringIndex: Int,
+        val slotInRing: Int,
+        val radius: Float,
+        val azimuthDeg: Float,
+        val elevationDeg: Float,
     )
+
+    private fun buildFrontFirstAzimuths(): List<RingEntry> {
+        val eq = (0 until EQUATOR_COUNT).map { k ->
+            val az = wrapSigned180(k * (360f / EQUATOR_COUNT))
+            RingEntry(0, k, EQUATOR_RADIUS_M, az, EQUATOR_ELEV_DEG)
+        }.sortedBy { kotlin.math.abs(it.azimuthDeg) }
+
+        val up = (0 until UPPER_COUNT).map { k ->
+            val az = wrapSigned180(k * (360f / UPPER_COUNT) + UPPER_STAGGER_DEG)
+            RingEntry(1, k, UPPER_RADIUS_M, az, UPPER_ELEV_DEG)
+        }.sortedBy { kotlin.math.abs(it.azimuthDeg) }
+
+        val low = (0 until LOWER_COUNT).map { k ->
+            val az = wrapSigned180(k * (360f / LOWER_COUNT) + LOWER_STAGGER_DEG)
+            RingEntry(2, k, LOWER_RADIUS_M, az, LOWER_ELEV_DEG)
+        }.sortedBy { kotlin.math.abs(it.azimuthDeg) }
+
+        // Interleave front-facing slots across equator/upper/lower so even small app sets
+        // wrap gracefully in front and around 360 degrees as count grows.
+        val result = ArrayList<RingEntry>(ITEMS_PER_PAGE)
+        val maxLen = maxOf(eq.size, up.size, low.size)
+        for (idx in 0 until maxLen) {
+            if (idx < eq.size) result.add(eq[idx])
+            if (idx < up.size) result.add(up[idx])
+            if (idx < low.size) result.add(low[idx])
+        }
+        return result
+    }
+
+    private fun wrapSigned180(deg: Float): Float {
+        var d = deg % 360f
+        if (d > 180f) d -= 360f
+        if (d <= -180f) d += 360f
+        return d
+    }
 
     fun pageCount(totalItems: Int): Int {
         if (totalItems <= 0) return 1
@@ -128,9 +196,16 @@ object ConstellationLayout {
     }
 
     /**
-     * Converts spherical coordinates into a 3D pose oriented inward toward the origin (0,0,0).
-     * `azimuthDeg > 0` places the bubble to the user's right (`+X`), yawed inward.
-     * `elevationDeg > 0` places the bubble above eye level (`+Y`), tilted downward toward origin.
+     * Converts spherical coordinates into a 3D pose whose local `+Z` points directly inward
+     * toward the origin `(0, 0, 0)` across the full 360-degree sphere.
+     *
+     * Derivation:
+     * - Position unit vector: `(cos(el) sin(az), sin(el), -cos(el) cos(az))`
+     * - Inward unit vector: `(-cos(el) sin(az), -sin(el), +cos(el) cos(az))`
+     * - Applying `qYaw(-az)` then `qPitch(+el)` maps local `+Z = (0,0,1)` to:
+     *   - After `qPitch(+el)` around `+X`: `(0, -sin(el), cos(el))`
+     *   - After `qYaw(-az)` around `+Y`: `(-sin(az) cos(el), -sin(el), cos(az) cos(el))`
+     *   which matches the inward vector exactly!
      */
     fun sphericalPose(radius: Float, azimuthDeg: Float, elevationDeg: Float): SpatialPose {
         val az = azimuthDeg * (PI / 180.0)
@@ -140,9 +215,8 @@ object ConstellationLayout {
         val y = (radius * sin(el)).toFloat()
         val z = (-radius * cosEl * cos(az)).toFloat()
 
-        // Inward-facing rotation: yaw around Y by -az, then pitch around local X by -el.
         val yaw = (-az).toFloat()
-        val pitch = (-el).toFloat()
+        val pitch = (+el).toFloat()
         val q = eulerYX(yaw, pitch)
         return SpatialPose(Vec3(x, y, z), q)
     }
