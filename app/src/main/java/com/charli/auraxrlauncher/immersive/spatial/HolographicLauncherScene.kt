@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -45,6 +46,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleCoroutineScope
+import androidx.lifecycle.findViewTreeLifecycleOwner
+import androidx.lifecycle.findViewTreeViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.findViewTreeSavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import androidx.xr.arcore.Hand
 import androidx.xr.arcore.HandJointType
 import androidx.xr.arcore.TrackingState
@@ -304,17 +311,13 @@ class HolographicLauncherScene(
         activeOrb.setEnabled(isOpen)
 
         val uiState = BubbleUiState(isOpen = mutableStateOf(isOpen))
-        val faceView = ComposeView(activity).apply {
-            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
-            setBackgroundColor(android.graphics.Color.TRANSPARENT)
-            setContent {
-                HolographicBubbleFace(
-                    context = activity,
-                    app = app,
-                    visualState = uiState.visualState.value,
-                    isOpen = uiState.isOpen.value,
-                )
-            }
+        val faceView = createSpatialComposeHost {
+            HolographicBubbleFace(
+                context = activity,
+                app = app,
+                visualState = uiState.visualState.value,
+                isOpen = uiState.isOpen.value,
+            )
         }
         val facePanel = PanelEntity.create(
             session = session,
@@ -457,44 +460,40 @@ class HolographicLauncherScene(
 
     private fun spawnControlPill(root: Entity) {
         val pillPose = ConstellationLayout.controlPillPose().toXrPose()
-        val pillView = ComposeView(activity).apply {
-            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
-            setBackgroundColor(android.graphics.Color.TRANSPARENT)
-            setContent {
-                HolographicControlPill(
-                    page = currentPageState.value,
-                    pageCount = pageCountState.value,
-                    sortOrder = sortOrderState.value,
-                    statusMessage = statusMessageState.value,
-                    handTrackingActive = handTrackingActiveState.value,
-                    onPrevPage = {
-                        if (currentPageState.value > 0) {
-                            currentPageState.value -= 1
-                            rebuildBubbles()
-                        }
-                    },
-                    onNextPage = {
-                        if (currentPageState.value < pageCountState.value - 1) {
-                            currentPageState.value += 1
-                            rebuildBubbles()
-                        }
-                    },
-                    onToggleSort = {
-                        sortOrderState.value = if (sortOrderState.value == SortOrder.ALPHABETICAL) {
-                            SortOrder.RECENT
-                        } else {
-                            SortOrder.ALPHABETICAL
-                        }
+        val pillView = createSpatialComposeHost {
+            HolographicControlPill(
+                page = currentPageState.value,
+                pageCount = pageCountState.value,
+                sortOrder = sortOrderState.value,
+                statusMessage = statusMessageState.value,
+                handTrackingActive = handTrackingActiveState.value,
+                onPrevPage = {
+                    if (currentPageState.value > 0) {
+                        currentPageState.value -= 1
                         rebuildBubbles()
-                    },
-                    onRefresh = {
-                        statusMessageState.value = "Refreshing holographic orbs…"
-                        onRefreshApps()
-                    },
-                    onOpenAccessibility = onOpenAccessibilitySettings,
-                    onOpenUsage = onOpenUsageSettings,
-                )
-            }
+                    }
+                },
+                onNextPage = {
+                    if (currentPageState.value < pageCountState.value - 1) {
+                        currentPageState.value += 1
+                        rebuildBubbles()
+                    }
+                },
+                onToggleSort = {
+                    sortOrderState.value = if (sortOrderState.value == SortOrder.ALPHABETICAL) {
+                        SortOrder.RECENT
+                    } else {
+                        SortOrder.ALPHABETICAL
+                    }
+                    rebuildBubbles()
+                },
+                onRefresh = {
+                    statusMessageState.value = "Refreshing holographic orbs…"
+                    onRefreshApps()
+                },
+                onOpenAccessibility = onOpenAccessibilitySettings,
+                onOpenUsage = onOpenUsageSettings,
+            )
         }
         controlPillEntity = PanelEntity.create(
             session = session,
@@ -505,6 +504,48 @@ class HolographicLauncherScene(
             parent = root,
         ).also {
             runCatching { it.cornerRadius = 0.04f }
+        }
+    }
+
+    private fun createSpatialComposeHost(content: @Composable () -> Unit): View {
+        val host = object : FrameLayout(activity) {
+            override fun onAttachedToWindow() {
+                attachViewTreeOwners(this)
+                var ancestor = parent
+                while (ancestor is View) {
+                    attachViewTreeOwners(ancestor)
+                    ancestor = ancestor.parent
+                }
+                super.onAttachedToWindow()
+            }
+        }
+        host.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        attachViewTreeOwners(host)
+        val composeView = ComposeView(activity).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            attachViewTreeOwners(this)
+            setContent(content)
+        }
+        host.addView(
+            composeView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        return host
+    }
+
+    private fun attachViewTreeOwners(view: View) {
+        if (view.findViewTreeLifecycleOwner() == null) {
+            view.setViewTreeLifecycleOwner(activity)
+        }
+        if (view.findViewTreeViewModelStoreOwner() == null) {
+            view.setViewTreeViewModelStoreOwner(activity)
+        }
+        if (view.findViewTreeSavedStateRegistryOwner() == null) {
+            view.setViewTreeSavedStateRegistryOwner(activity)
         }
     }
 
