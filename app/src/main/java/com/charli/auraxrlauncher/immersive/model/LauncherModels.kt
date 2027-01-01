@@ -22,6 +22,9 @@ data class DockAppItem(
 enum class SortOrder(val label: String) {
     ALPHABETICAL("A–Z"),
     RECENT("Recent"),
+    MANUAL("Manual");
+
+    fun next(): SortOrder = entries[(ordinal + 1) % entries.size]
 }
 
 enum class GridDensity(val label: String, val rows: Int, val columns: Int) {

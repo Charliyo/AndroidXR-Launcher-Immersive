@@ -67,12 +67,12 @@ class ConstellationLayoutTest {
     @Test
     fun utilityOrbsSitBelowFrontAtArmReach() {
         val utility = ConstellationLayout.utilityOrbSlots()
-        assertEquals(4, utility.size)
+        assertEquals(6, utility.size)
         for (slot in utility) {
             assertTrue(slot.isUtilityOrb)
             assertEquals(ConstellationLayout.UTILITY_RADIUS_M, slot.pose.position.length(), 0.002f)
             assertTrue("Utility orbs must sit below eye level", slot.pose.position.y < -0.35f)
-            assertTrue("Utility orbs must sit in front", slot.pose.position.z < -0.35f)
+            assertTrue("Utility orbs must sit in front", slot.pose.position.z < -0.20f)
         }
     }
 

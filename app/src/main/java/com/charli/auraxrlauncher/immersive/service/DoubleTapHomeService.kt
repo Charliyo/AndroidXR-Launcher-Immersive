@@ -21,6 +21,15 @@ class DoubleTapHomeService : AccessibilityService() {
         private const val TAG = "AuraXRLauncherHolo"
         private const val KEYCODE_MACRO_2 = 314
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+
+        @Volatile
+        private var activeInstance: DoubleTapHomeService? = null
+
+        fun openQuickSettings(): Boolean {
+            val svc = activeInstance ?: return false
+            return runCatching { svc.performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS) }
+                .getOrDefault(false)
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -38,6 +47,7 @@ class DoubleTapHomeService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        activeInstance = this
         AppStateRepository.loadServicePrefs(this)
         AppStateRepository.doubleTapServiceConnected.value = true
         syncDetectorSettings()
@@ -60,6 +70,7 @@ class DoubleTapHomeService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        if (activeInstance === this) activeInstance = null
         handler.removeCallbacks(pendingSingleTapRunnable)
         windowRefreshCoalescer.close()
         windowRefreshExecutor.shutdownNow()
@@ -69,6 +80,7 @@ class DoubleTapHomeService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         handler.removeCallbacks(pendingSingleTapRunnable)
         windowRefreshCoalescer.close()
         windowRefreshExecutor.shutdownNow()

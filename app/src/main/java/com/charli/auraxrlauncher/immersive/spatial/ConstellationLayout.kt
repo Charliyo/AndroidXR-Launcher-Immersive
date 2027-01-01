@@ -59,7 +59,7 @@ data class ConstellationSlot(
  * - Equator (`0 deg`, `r = 0.72 m`): 12 orbs every `30 deg` (`0, 30, ..., 330`).
  * - Upper (`+24 deg`, `r = 0.76 m`): 10 orbs every `36 deg`, staggered `+18 deg`.
  * - Lower (`-22 deg`, `r = 0.76 m`): 10 orbs every `36 deg`, staggered `+18 deg`.
- * Plus 4 pokeable 3D utility orbs (`VR/MR`, `Recenter`, `Layer`, `Sort`) at `-40 deg`, `r = 0.64 m`.
+ * Plus 6 pokeable 3D utility orbs (`VR/MR`, `Recenter`, `Layer`, `Sort`, `Quick Set`, `Close All`) at `-40 deg`, `r = 0.64 m`.
  */
 object ConstellationLayout {
     const val EQUATOR_COUNT = 12
@@ -80,7 +80,7 @@ object ConstellationLayout {
 
     const val UTILITY_RADIUS_M = 0.64f
     const val UTILITY_ELEV_DEG = -40f
-    val UTILITY_AZIMUTHS_DEG = floatArrayOf(-39f, -13f, 13f, 39f)
+    val UTILITY_AZIMUTHS_DEG = floatArrayOf(-60f, -36f, -12f, 12f, 36f, 60f)
 
     /**
      * Generates slots ordered front-first around `0 deg` azimuth, alternating outward
@@ -110,7 +110,7 @@ object ConstellationLayout {
         return slots
     }
 
-    /** Utility orbs arranged in a compact low-front arc (`-39, -13, +13, +39 deg` at `-40 deg`). */
+    /** Utility orbs arranged in a compact low-front arc (`-60, -36, -12, +12, +36, +60 deg` at `-40 deg`). */
     fun utilityOrbSlots(count: Int = UTILITY_AZIMUTHS_DEG.size): List<ConstellationSlot> {
         val clamped = count.coerceIn(0, UTILITY_AZIMUTHS_DEG.size)
         val slots = ArrayList<ConstellationSlot>(clamped)
@@ -121,7 +121,7 @@ object ConstellationLayout {
                 0f
             } else {
                 val frac = (i.toFloat() / (clamped - 1).toFloat()) * 2f - 1f
-                frac * 39f
+                frac * 60f
             }
             slots.add(
                 ConstellationSlot(

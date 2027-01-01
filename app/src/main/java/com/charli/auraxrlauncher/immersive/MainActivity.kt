@@ -189,6 +189,15 @@ class MainActivity : ComponentActivity() {
                         onLaunchApp = { pkg ->
                             AppStateRepository.launchApp(this@MainActivity, pkg)
                         },
+                        onOpenAppInfo = { pkg ->
+                            AppStateRepository.openAppInfo(this@MainActivity, pkg)
+                        },
+                        onOpenQuickSettings = {
+                            AppStateRepository.openQuickSettings(this@MainActivity)
+                        },
+                        onCloseAllApps = {
+                            AppStateRepository.closeAllApps(this@MainActivity)
+                        },
                         onRefreshApps = {
                             AppStateRepository.clearIconCache()
                             AppStateRepository.refreshUsageStats(this@MainActivity)
@@ -242,9 +251,11 @@ class MainActivity : ComponentActivity() {
                     val dx = abs(ev.rawX - touchDownX)
                     val dy = abs(ev.rawY - touchDownY)
                     val held = SystemClock.uptimeMillis() - touchDownTimeMs
-                    if (!longPressHandled && held >= 550L && dx < 24f && dy < 24f) {
+                    if (!longPressHandled && held >= 650L && dx < 24f && dy < 24f) {
                         longPressHandled = true
-                        scene.recenterLaser()
+                        if (!scene.triggerLaserLongPress()) {
+                            scene.recenterLaser()
+                        }
                     }
                 }
                 MotionEvent.ACTION_UP -> {
@@ -253,6 +264,11 @@ class MainActivity : ComponentActivity() {
                     val held = SystemClock.uptimeMillis() - touchDownTimeMs
                     if (longPressHandled) {
                         return true
+                    }
+                    if (abs(dy) > 90f && abs(dy) > abs(dx) * 1.5f) {
+                        if (scene.nudgeSelectedOrbDistance(if (dy < 0f) 0.14f else -0.14f)) {
+                            return true
+                        }
                     }
                     if (abs(dx) > 110f && abs(dx) > abs(dy) * 1.5f) {
                         scene.cycleLayer(if (dx < 0f) 1 else -1)

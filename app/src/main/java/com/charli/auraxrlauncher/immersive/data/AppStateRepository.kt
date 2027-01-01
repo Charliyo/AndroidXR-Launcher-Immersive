@@ -1,17 +1,21 @@
 package com.charli.auraxrlauncher.immersive.data
 
+import android.app.ActivityManager
 import android.app.AppOpsManager
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Process
+import android.provider.Settings
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.graphics.drawable.toBitmap
 import com.charli.auraxrlauncher.immersive.model.DoubleTapInterceptMode
 import com.charli.auraxrlauncher.immersive.model.InstalledApp
 import com.charli.auraxrlauncher.immersive.service.DoubleTapDetector
+import com.charli.auraxrlauncher.immersive.service.DoubleTapHomeService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -201,6 +205,54 @@ object AppStateRepository {
             recordAppActivity(packageName)
             true
         }.getOrDefault(false)
+    }
+
+    fun openAppInfo(context: Context, packageName: String): Boolean {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:$packageName"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun openQuickSettings(context: Context) {
+        if (DoubleTapHomeService.openQuickSettings()) {
+            return
+        }
+        val expanded = runCatching {
+            val statusBarService = context.getSystemService("statusbar") ?: return@runCatching false
+            val method = statusBarService.javaClass.getMethod("expandSettingsPanel")
+            method.invoke(statusBarService)
+            true
+        }.getOrDefault(false)
+        if (!expanded) {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
+
+    fun closeAllApps(context: Context): Int {
+        val selfPkg = context.packageName
+        val targets = buildSet {
+            addAll(_installedApps.value.map { it.packageName })
+            addAll(_openPackages.value)
+        }.filter { it.isNotBlank() && it != selfPkg && it != "com.android.systemui" }
+
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        if (am != null) {
+            for (pkg in targets) {
+                runCatching { am.killBackgroundProcesses(pkg) }
+            }
+        }
+        _openPackages.value = emptySet()
+        _sessionRecentMs.value = emptyMap()
+        _dismissedDockPackages.value = emptySet()
+        mergeLastUsedIntoInstalledApps()
+        return targets.size
     }
 
     fun loadAppIcon(context: Context, packageName: String): ImageBitmap? {

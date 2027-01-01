@@ -49,6 +49,7 @@ import com.charli.auraxrlauncher.immersive.model.InstalledApp
 import com.charli.auraxrlauncher.immersive.model.SortOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -75,6 +76,9 @@ class HolographicLauncherScene(
     private val scope: LifecycleCoroutineScope,
     private val session: Session,
     private val onLaunchApp: (String) -> Unit,
+    private val onOpenAppInfo: (String) -> Unit,
+    private val onOpenQuickSettings: () -> Unit,
+    private val onCloseAllApps: () -> Int,
     private val onRefreshApps: () -> Unit,
     private val onOpenAccessibilitySettings: () -> Unit,
     private val onOpenUsageSettings: () -> Unit,
@@ -97,6 +101,12 @@ class HolographicLauncherScene(
         private const val POKE_PUSH_MAX_M = 0.025f
         private const val DEFAULT_LASER_LENGTH_M = 0.85f
         private const val LASER_HIT_RADIUS_M = 0.088f
+        private const val PINCH_PREVIEW_MS = 250L
+        private const val PINCH_LONG_PRESS_MS = 650L
+        private const val MANUAL_PANEL_WIDTH_M = 0.62f
+        private const val MANUAL_PANEL_HEIGHT_M = 0.145f
+        private const val MANUAL_PANEL_RADIUS_M = 0.60f
+        private const val MANUAL_PANEL_ELEV_DEG = -25f
         private val LASER_ORIGIN_IN_ROOT = Vec3(0.11f, -0.20f, -0.06f)
 
         private val iconCache = ConcurrentHashMap<String, Drawable>()
@@ -116,21 +126,26 @@ class HolographicLauncherScene(
 
     private class OrbNode(
         val id: String,
+        val packageName: String?,
         val label: String,
-        val homePos: Vec3,
-        val homePose: Pose,
-        val outwardDir: Vec3,
+        var homePos: Vec3,
+        var homePose: Pose,
+        var outwardDir: Vec3,
         val anchor: Entity,
         val orbEntity: GltfModelEntity,
         val facePanel: PanelEntity,
         val faceView: BubbleFaceView,
-        val detector: PokeLaunchDetector,
+        var detector: PokeLaunchDetector,
         val accentColor: Int,
+        var baseScale: Float = 1.0f,
         val onTrigger: () -> Unit,
         var lastState: PokeState = PokeState.IDLE,
         var lastDepth: Float = -1f,
         var hoveredByRay: Boolean = false,
         var hoveredByLaser: Boolean = false,
+        var isSelectedForEdit: Boolean = false,
+        var pinchHoldJob: Job? = null,
+        var pinchLongPressTriggered: Boolean = false,
     )
 
     private val mainExecutor = activity.mainExecutor
@@ -145,6 +160,17 @@ class HolographicLauncherScene(
     private var currentLaserDir: Vec3 = Vec3(0f, 0f, -1f)
     private var currentLaserHitNode: OrbNode? = null
     private var laserActive = false
+
+    private var manualEditPanel: PanelEntity? = null
+    private var manualEditPanelView: ManualEditPanelView? = null
+    private var manualTransforms: Map<String, ManualOrbTransform> = emptyMap()
+    private var manualEditMode = false
+    private var selectedEditPackage: String? = null
+    private var aimMoveActive = false
+    private var swapArmed = false
+    private var lastResetTapMs = 0L
+    private var closeAllFeedbackJob: Job? = null
+    private var lastAimSaveMs = 0L
 
     private val appNodes = mutableListOf<OrbNode>()
     private val utilityNodes = mutableListOf<OrbNode>()
@@ -234,12 +260,16 @@ class HolographicLauncherScene(
                 ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55)
             }.getOrNull()
 
+            sortOrder = ManualLayoutStore.loadSortOrder(activity)
+            manualTransforms = ManualLayoutStore.loadLayout(activity)
+
             applyEnvironmentMode()
             tryConfigureTracking()
+            spawnManualEditPanel()
             spawnUtilityOrbs()
             startObservingApps()
             startPuckLaser()
-            Log.i(TAG, "Spawned 3D puck laser beam + reticle entities")
+            Log.i(TAG, "Spawned 3D puck laser beam + reticle + manual edit panel (sort=$sortOrder)")
         } catch (t: Throwable) {
             Log.e(TAG, "setupSpatialScene failed", t)
         }
@@ -459,12 +489,30 @@ class HolographicLauncherScene(
                 compareByDescending<InstalledApp> { it.lastUsedMs }
                     .thenBy { it.label.lowercase() },
             )
+            SortOrder.MANUAL -> {
+                val seeded = ManualLayoutMath.seedMissingApps(
+                    existing = manualTransforms,
+                    appsInDefaultOrder = latestApps.sortedBy { it.label.lowercase() }.map { it.packageName },
+                )
+                if (seeded != manualTransforms) {
+                    manualTransforms = seeded
+                    ManualLayoutStore.saveLayout(activity, manualTransforms)
+                }
+                latestApps.sortedWith(
+                    compareBy<InstalledApp> { manualTransforms[it.packageName]?.orderIndex ?: Int.MAX_VALUE }
+                        .thenBy { it.label.lowercase() },
+                )
+            }
         }
 
-        // Open/running apps sit front-and-center around 0 deg azimuth while filling all 360 deg.
-        val openList = baseSorted.filter { it.packageName in latestOpenPackages }
-        val closedList = baseSorted.filter { it.packageName !in latestOpenPackages }
-        val ordered = openList + closedList
+        // In Manual mode, preserve exact user ordering without pulling open apps to front.
+        val ordered = if (sortOrder == SortOrder.MANUAL) {
+            baseSorted
+        } else {
+            val openList = baseSorted.filter { it.packageName in latestOpenPackages }
+            val closedList = baseSorted.filter { it.packageName !in latestOpenPackages }
+            openList + closedList
+        }
 
         pageCount = ConstellationLayout.pageCount(ordered.size)
         val safePage = currentPage.coerceIn(0, pageCount - 1)
@@ -476,10 +524,18 @@ class HolographicLauncherScene(
             pageItems.forEach {
                 append(it.packageName)
                 append(if (it.packageName in latestOpenPackages) '*' else '.')
+                if (sortOrder == SortOrder.MANUAL) {
+                    val t = manualTransforms[it.packageName]
+                    if (t != null) {
+                        append(':').append(t.azimuthDeg).append(',').append(t.elevationDeg)
+                            .append(',').append(t.radiusM).append(',').append(t.scale)
+                    }
+                }
                 append(',')
             }
         }
         updateUtilityLabels()
+        updateManualEditPanel()
         if (!force && signature == lastRenderedSignature) {
             return
         }
@@ -499,27 +555,110 @@ class HolographicLauncherScene(
                     else -> loaded.amber to Color.parseColor("#FFFFB84D")
                 }
             }
+            val manualTransform = if (sortOrder == SortOrder.MANUAL) manualTransforms[app.packageName] else null
+            val orbSlot = if (manualTransform != null) {
+                ConstellationSlot(
+                    indexInPage = idx,
+                    ringIndex = 0,
+                    slotInRing = idx,
+                    azimuthDeg = manualTransform.azimuthDeg,
+                    elevationDeg = manualTransform.elevationDeg,
+                    isUtilityOrb = false,
+                    pose = ConstellationLayout.sphericalPose(
+                        radius = manualTransform.radiusM,
+                        azimuthDeg = manualTransform.azimuthDeg,
+                        elevationDeg = manualTransform.elevationDeg,
+                    ),
+                )
+            } else {
+                slots[idx]
+            }
+            val orbScale = manualTransform?.scale ?: 1.0f
             val node = spawnOrbNode(
                 root = root,
                 id = app.packageName,
+                packageName = app.packageName,
                 label = app.label,
                 badgeText = app.label.take(1).uppercase(),
-                slot = slots[idx],
+                slot = orbSlot,
                 model = model,
                 accentColor = accentColor,
                 isOpen = isOpen,
+                baseScale = orbScale,
                 onTrigger = {
                     playConfirmTone()
                     onLaunchApp(app.packageName)
                 },
             )
+            node.isSelectedForEdit = (manualEditMode && app.packageName == selectedEditPackage)
+            if (node.isSelectedForEdit) {
+                applyVisualState(node, PokeState.PROXIMITY, 0f)
+            }
             loadAppIconAsync(app.packageName, node.faceView)
             appNodes.add(node)
         }
 
         Log.i(
             TAG,
-            "Spawned ${appNodes.size} 360-degree VR app orbs (open=${openList.size}, layer=${safePage + 1}/$pageCount) + ${utilityNodes.size} utility orbs",
+            "Spawned ${appNodes.size} 360-degree VR app orbs (sort=$sortOrder, layer=${safePage + 1}/$pageCount) + ${utilityNodes.size} utility orbs",
+        )
+    }
+
+    private fun spawnManualEditPanel() {
+        val root = rootEntity ?: return
+        val panelView = ManualEditPanelView(
+            context = activity,
+            onToggleEdit = { toggleManualEditMode() },
+            onToggleAimMove = { toggleAimMove() },
+            onNudgeDistance = { delta -> nudgeSelectedOrbDistance(delta) },
+            onNudgeScale = { factor -> nudgeSelectedOrbScale(factor) },
+            onNudgeAngles = { dAz, dEl -> nudgeSelectedOrbAngles(dAz, dEl) },
+            onToggleSwap = { toggleSwapMode() },
+            onResetSelected = { handleResetManualAction() },
+        )
+        val pose = ConstellationLayout.sphericalPose(
+            radius = MANUAL_PANEL_RADIUS_M,
+            azimuthDeg = 0f,
+            elevationDeg = MANUAL_PANEL_ELEV_DEG,
+        ).toXrPose()
+        val panel = PanelEntity.create(
+            session = session,
+            view = panelView,
+            dimensions = FloatSize2d(MANUAL_PANEL_WIDTH_M, MANUAL_PANEL_HEIGHT_M),
+            name = "manual_edit_panel",
+            pose = pose,
+            parent = root,
+        )
+        runCatching { panel.cornerRadius = 0.025f }
+        panel.setEnabled(sortOrder == SortOrder.MANUAL)
+        manualEditPanel = panel
+        manualEditPanelView = panelView
+        updateManualEditPanel()
+    }
+
+    private fun updateManualEditPanel() {
+        val panel = manualEditPanel ?: return
+        val view = manualEditPanelView ?: return
+        val visible = sortOrder == SortOrder.MANUAL
+        panel.setEnabled(visible)
+        if (!visible) return
+
+        val selPkg = selectedEditPackage
+        val selApp = selPkg?.let { p -> latestApps.firstOrNull { it.packageName == p } }
+        val selT = selPkg?.let { manualTransforms[it] }
+        val status = when {
+            !manualEditMode -> "Manual Mode — tap Edit to arrange"
+            selApp == null || selT == null -> "Edit ON — tap an orb to select"
+            aimMoveActive -> "◎ Aim & click to drop ${selApp.label} (${"%.2f".format(selT.radiusM)}m)"
+            swapArmed -> "⇄ Tap 2nd orb to swap with ${selApp.label}"
+            else -> "✎ ${selApp.label} · ${"%.2f".format(selT.radiusM)}m · ${"%.1f".format(selT.scale)}×"
+        }
+        view.updateState(
+            editMode = manualEditMode,
+            statusText = status,
+            hasSelection = selApp != null,
+            aimMoveActive = aimMoveActive,
+            swapActive = swapArmed,
         )
     }
 
@@ -528,7 +667,7 @@ class HolographicLauncherScene(
         val loaded = models ?: return
         clearNodes(utilityNodes)
 
-        val slots = ConstellationLayout.utilityOrbSlots(4)
+        val slots = ConstellationLayout.utilityOrbSlots(6)
         val amber = Color.parseColor("#FFFFB84D")
 
         val specs = listOf(
@@ -547,10 +686,27 @@ class HolographicLauncherScene(
                     playConfirmTone()
                 }
             },
-            Triple("util_sort", if (sortOrder == SortOrder.ALPHABETICAL) "A–Z" else "Recent", "⇅") to {
-                sortOrder = if (sortOrder == SortOrder.ALPHABETICAL) SortOrder.RECENT else SortOrder.ALPHABETICAL
-                rebuildAppOrbs()
+            Triple("util_sort", sortOrder.label, "⇅") to {
+                sortOrder = sortOrder.next()
+                ManualLayoutStore.saveSortOrder(activity, sortOrder)
+                if (sortOrder != SortOrder.MANUAL) {
+                    manualEditMode = false
+                    selectedEditPackage = null
+                    aimMoveActive = false
+                    swapArmed = false
+                }
+                rebuildAppOrbs(force = true)
                 playConfirmTone()
+            },
+            Triple("util_quick_settings", "Quick Set", "⚙") to {
+                playConfirmTone()
+                onOpenQuickSettings()
+            },
+            Triple("util_close_all", "Close All", "✕") to {
+                playConfirmTone()
+                val closed = onCloseAllApps()
+                showCloseAllFeedback(closed)
+                rebuildAppOrbs(force = true)
             },
         )
 
@@ -558,15 +714,29 @@ class HolographicLauncherScene(
             val node = spawnOrbNode(
                 root = root,
                 id = meta.first,
+                packageName = null,
                 label = meta.second,
                 badgeText = meta.third,
                 slot = slots[idx],
                 model = loaded.amber,
                 accentColor = amber,
                 isOpen = false,
+                baseScale = 1.0f,
                 onTrigger = action,
             )
             utilityNodes.add(node)
+        }
+    }
+
+    private fun showCloseAllFeedback(closedCount: Int) {
+        val node = utilityNodes.firstOrNull { it.id == "util_close_all" } ?: return
+        closeAllFeedbackJob?.cancel()
+        node.faceView.updateText("Closed $closedCount", "✓")
+        closeAllFeedbackJob = scope.launch {
+            delay(1800L)
+            if (!disposed) {
+                utilityNodes.firstOrNull { it.id == "util_close_all" }?.faceView?.updateText("Close All", "✕")
+            }
         }
     }
 
@@ -578,23 +748,188 @@ class HolographicLauncherScene(
                     if (vrModeEnabled) "◉" else "◎",
                 )
                 "util_layer" -> node.faceView.updateText("Layer ${currentPage + 1}/$pageCount", "⇄")
-                "util_sort" -> node.faceView.updateText(
-                    if (sortOrder == SortOrder.ALPHABETICAL) "A–Z" else "Recent",
-                    "⇅",
-                )
+                "util_sort" -> node.faceView.updateText(sortOrder.label, "⇅")
             }
         }
     }
 
+    private fun toggleManualEditMode() {
+        manualEditMode = !manualEditMode
+        if (!manualEditMode) {
+            selectedEditPackage = null
+            aimMoveActive = false
+            swapArmed = false
+        }
+        refreshSelectionVisuals()
+        updateManualEditPanel()
+        playConfirmTone()
+    }
+
+    private fun toggleAimMove() {
+        if (!manualEditMode || selectedEditPackage == null) return
+        swapArmed = false
+        aimMoveActive = !aimMoveActive
+        updateManualEditPanel()
+        playConfirmTone()
+    }
+
+    private fun toggleSwapMode() {
+        if (!manualEditMode || selectedEditPackage == null) return
+        aimMoveActive = false
+        swapArmed = !swapArmed
+        updateManualEditPanel()
+        playConfirmTone()
+    }
+
+    private fun handleResetManualAction() {
+        val sel = selectedEditPackage
+        if (sel != null) {
+            val current = manualTransforms[sel] ?: return
+            val resetT = ManualLayoutMath.defaultTransformForIndex(current.orderIndex)
+            manualTransforms = manualTransforms.toMutableMap().apply { put(sel, resetT) }
+            ManualLayoutStore.saveLayout(activity, manualTransforms)
+            applyTransformLive(sel, resetT)
+            aimMoveActive = false
+            swapArmed = false
+            updateManualEditPanel()
+            playConfirmTone()
+            return
+        }
+        // Double-tap Reset with nothing selected resets the entire custom layout.
+        val now = SystemClock.uptimeMillis()
+        if (now - lastResetTapMs < 1500L) {
+            lastResetTapMs = 0L
+            ManualLayoutStore.clearLayout(activity)
+            manualTransforms = emptyMap()
+            aimMoveActive = false
+            swapArmed = false
+            rebuildAppOrbs(force = true)
+            playDoubleConfirmTone()
+        } else {
+            lastResetTapMs = now
+            manualEditPanelView?.updateState(
+                editMode = manualEditMode,
+                statusText = "Tap Reset again to reset ALL orbs",
+                hasSelection = false,
+                aimMoveActive = false,
+                swapActive = false,
+            )
+            playConfirmTone()
+        }
+    }
+
+    fun nudgeSelectedOrbDistance(deltaM: Float): Boolean {
+        if (!manualEditMode) return false
+        val pkg = selectedEditPackage ?: return false
+        val current = manualTransforms[pkg] ?: return false
+        val next = ManualLayoutMath.nudgeRadius(current, deltaM)
+        manualTransforms = manualTransforms.toMutableMap().apply { put(pkg, next) }
+        ManualLayoutStore.saveLayout(activity, manualTransforms)
+        applyTransformLive(pkg, next)
+        updateManualEditPanel()
+        return true
+    }
+
+    private fun nudgeSelectedOrbScale(factor: Float) {
+        val pkg = selectedEditPackage ?: return
+        val current = manualTransforms[pkg] ?: return
+        val next = ManualLayoutMath.nudgeScale(current, factor)
+        manualTransforms = manualTransforms.toMutableMap().apply { put(pkg, next) }
+        ManualLayoutStore.saveLayout(activity, manualTransforms)
+        applyTransformLive(pkg, next)
+        updateManualEditPanel()
+    }
+
+    private fun nudgeSelectedOrbAngles(deltaAzDeg: Float, deltaElDeg: Float) {
+        val pkg = selectedEditPackage ?: return
+        val current = manualTransforms[pkg] ?: return
+        val next = ManualLayoutMath.nudgeAngles(current, deltaAzDeg, deltaElDeg)
+        manualTransforms = manualTransforms.toMutableMap().apply { put(pkg, next) }
+        ManualLayoutStore.saveLayout(activity, manualTransforms)
+        applyTransformLive(pkg, next)
+        updateManualEditPanel()
+    }
+
+    private fun applyTransformLive(pkg: String, transform: ManualOrbTransform) {
+        val node = appNodes.firstOrNull { it.packageName == pkg } ?: return
+        val newPose = ConstellationLayout.sphericalPose(
+            radius = transform.radiusM,
+            azimuthDeg = transform.azimuthDeg,
+            elevationDeg = transform.elevationDeg,
+        )
+        node.homePos = newPose.position
+        node.homePose = newPose.toXrPose()
+        node.outwardDir = newPose.position.normalized()
+        node.baseScale = transform.scale
+        node.detector = createPokeDetectorForScale(transform.scale)
+        node.anchor.setPose(node.homePose, Space.PARENT)
+        node.lastState = PokeState.IDLE
+        node.lastDepth = -1f
+        refreshNodeHoverVisual(node)
+    }
+
+    private fun refreshSelectionVisuals() {
+        for (node in appNodes) {
+            node.isSelectedForEdit = (manualEditMode && node.packageName == selectedEditPackage)
+            refreshNodeHoverVisual(node)
+        }
+    }
+
+    private fun handleOrbActivated(node: OrbNode) {
+        val pkg = node.packageName
+        if (pkg == null) {
+            // Utility orbs always run normally.
+            node.onTrigger()
+            return
+        }
+        if (manualEditMode) {
+            when {
+                aimMoveActive && pkg == selectedEditPackage -> {
+                    aimMoveActive = false
+                    ManualLayoutStore.saveLayout(activity, manualTransforms)
+                    playDoubleConfirmTone()
+                }
+                swapArmed && selectedEditPackage != null && selectedEditPackage != pkg -> {
+                    val firstPkg = selectedEditPackage!!
+                    manualTransforms = ManualLayoutMath.swapOrbs(manualTransforms, firstPkg, pkg)
+                    ManualLayoutStore.saveLayout(activity, manualTransforms)
+                    swapArmed = false
+                    selectedEditPackage = null
+                    rebuildAppOrbs(force = true)
+                    playDoubleConfirmTone()
+                    return
+                }
+                else -> {
+                    selectedEditPackage = pkg
+                    aimMoveActive = false
+                    swapArmed = false
+                    playConfirmTone()
+                }
+            }
+            refreshSelectionVisuals()
+            updateManualEditPanel()
+            return
+        }
+        node.onTrigger()
+    }
+
+    private fun createPokeDetectorForScale(scale: Float): PokeLaunchDetector = PokeLaunchDetector(
+        proximityRadiusM = 0.13f * scale,
+        pokeRadiusM = 0.068f * scale,
+        deepPokeRadiusM = 0.048f * scale,
+    )
+
     private fun spawnOrbNode(
         root: Entity,
         id: String,
+        packageName: String?,
         label: String,
         badgeText: String,
         slot: ConstellationSlot,
         model: GltfModel,
         accentColor: Int,
         isOpen: Boolean,
+        baseScale: Float,
         onTrigger: () -> Unit,
     ): OrbNode {
         val homePose = slot.pose.toXrPose()
@@ -607,16 +942,31 @@ class HolographicLauncherScene(
             pose = homePose,
             parent = root,
         )
+        anchor.setScale(baseScale, Space.PARENT)
 
         val orbEntity = GltfModelEntity.create(session, model, Pose.Identity, anchor)
 
+        lateinit var nodeRef: OrbNode
         val faceView = BubbleFaceView(
             context = activity,
             label = label,
             badgeText = badgeText,
             accentColor = accentColor,
             isOpen = isOpen,
-            onClick = onTrigger,
+            onClick = { handleOrbActivated(nodeRef) },
+            onLongClick = if (packageName != null) {
+                {
+                    if (!manualEditMode) {
+                        playDoubleConfirmTone()
+                        onOpenAppInfo(packageName)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } else {
+                null
+            },
         )
 
         // Seated inside the r=0.064m crystal sphere right at its center (+2mm forward)
@@ -633,6 +983,7 @@ class HolographicLauncherScene(
 
         val node = OrbNode(
             id = id,
+            packageName = packageName,
             label = label,
             homePos = homePos,
             homePose = homePose,
@@ -641,10 +992,12 @@ class HolographicLauncherScene(
             orbEntity = orbEntity,
             facePanel = facePanel,
             faceView = faceView,
-            detector = PokeLaunchDetector(),
+            detector = createPokeDetectorForScale(baseScale),
             accentColor = accentColor,
+            baseScale = baseScale,
             onTrigger = onTrigger,
         )
+        nodeRef = node
 
         val interactable = InteractableComponent.create(session, mainExecutor) { event ->
             handleRayInputEvent(node, event)
@@ -686,10 +1039,26 @@ class HolographicLauncherScene(
     }
 
     fun triggerLaserClick(): Boolean {
+        if (manualEditMode && aimMoveActive && selectedEditPackage != null) {
+            aimMoveActive = false
+            ManualLayoutStore.saveLayout(activity, manualTransforms)
+            updateManualEditPanel()
+            playDoubleConfirmTone()
+            return true
+        }
         val hitNode = currentLaserHitNode ?: return false
         Log.i(TAG, "Laser click triggered ${hitNode.id}")
         playConfirmTone()
-        hitNode.onTrigger()
+        handleOrbActivated(hitNode)
+        return true
+    }
+
+    fun triggerLaserLongPress(): Boolean {
+        if (manualEditMode) return false
+        val pkg = currentLaserHitNode?.packageName ?: return false
+        Log.i(TAG, "Laser long-press App Info for $pkg")
+        playDoubleConfirmTone()
+        onOpenAppInfo(pkg)
         return true
     }
 
@@ -713,13 +1082,38 @@ class HolographicLauncherScene(
         val dir = currentLaserDir.normalized()
         val beamRot = PuckLaserMath.orientationFromMinusZ(dir).toXrQuat()
 
+        // While Aim-Move is active in Manual mode, glide the selected orb smoothly along the ray.
+        val selPkg = selectedEditPackage
+        if (manualEditMode && aimMoveActive && selPkg != null) {
+            val currentT = manualTransforms[selPkg]
+            if (currentT != null) {
+                val moved = ManualLayoutMath.moveAlongRay(currentT, origin, dir)
+                manualTransforms = manualTransforms.toMutableMap().apply { put(selPkg, moved) }
+                applyTransformLive(selPkg, moved)
+                val now = SystemClock.uptimeMillis()
+                if (now - lastAimSaveMs > 250L) {
+                    lastAimSaveMs = now
+                    ManualLayoutStore.saveLayout(activity, manualTransforms)
+                }
+                val aimEnd = origin + dir * moved.radiusM
+                beam.setEnabled(true)
+                beam.setPose(Pose(origin.toXrVector3(), beamRot), Space.PARENT)
+                beam.setScale(Vector3(1f, 1f, moved.radiusM.coerceIn(0.20f, 2.2f)), Space.PARENT)
+                reticle.setEnabled(true)
+                reticle.setPose(Pose(aimEnd.toXrVector3(), beamRot), Space.PARENT)
+                reticle.setScale(1.2f, Space.PARENT)
+                updateManualEditPanel()
+                return
+            }
+        }
+
         val allNodes = ArrayList<OrbNode>(appNodes.size + utilityNodes.size)
         allNodes.addAll(appNodes)
         allNodes.addAll(utilityNodes)
 
-        val targets = allNodes.map { LaserTarget(it.id, it.homePos, LASER_HIT_RADIUS_M) }
-        val hit = PuckLaserMath.findClosestOrbHit(origin, dir, targets, LASER_HIT_RADIUS_M)
-        val beamLen = (hit?.distanceM ?: DEFAULT_LASER_LENGTH_M).coerceIn(0.15f, 1.4f)
+        val targets = allNodes.map { LaserTarget(it.id, it.homePos, LASER_HIT_RADIUS_M * it.baseScale) }
+        val hit = PuckLaserMath.findClosestOrbHit(origin, dir, targets)
+        val beamLen = (hit?.distanceM ?: DEFAULT_LASER_LENGTH_M).coerceIn(0.15f, 2.2f)
         val endPoint = hit?.hitPoint ?: (origin + dir * beamLen)
 
         beam.setEnabled(true)
@@ -747,10 +1141,17 @@ class HolographicLauncherScene(
     private fun refreshNodeHoverVisual(node: OrbNode) {
         val effectiveState = when {
             node.detector.state != PokeState.IDLE -> node.detector.state
+            node.isSelectedForEdit -> PokeState.PROXIMITY
             node.hoveredByLaser || node.hoveredByRay -> PokeState.PROXIMITY
             else -> PokeState.IDLE
         }
         applyVisualState(node, effectiveState, node.lastDepth.coerceAtLeast(0f))
+    }
+
+    private fun cancelPinchHold(node: OrbNode) {
+        node.pinchHoldJob?.cancel()
+        node.pinchHoldJob = null
+        node.faceView.updateText(node.label, node.label.take(1).uppercase())
     }
 
     private fun handleRayInputEvent(node: OrbNode, event: InputEvent) {
@@ -761,10 +1162,42 @@ class HolographicLauncherScene(
             }
             InputEvent.Action.HOVER_EXIT -> {
                 node.hoveredByRay = false
+                cancelPinchHold(node)
                 refreshNodeHoverVisual(node)
             }
+            InputEvent.Action.DOWN -> {
+                val pkg = node.packageName
+                node.pinchLongPressTriggered = false
+                if (pkg != null && !manualEditMode) {
+                    cancelPinchHold(node)
+                    node.pinchHoldJob = scope.launch {
+                        delay(PINCH_PREVIEW_MS)
+                        if (disposed) return@launch
+                        applyVisualState(node, PokeState.POKING, 0.7f)
+                        node.faceView.updateText("App Info…", "ℹ")
+                        delay(PINCH_LONG_PRESS_MS - PINCH_PREVIEW_MS)
+                        if (disposed) return@launch
+                        node.pinchLongPressTriggered = true
+                        node.faceView.updateText(node.label, node.label.take(1).uppercase())
+                        playDoubleConfirmTone()
+                        Log.i(TAG, "Pinch long-press App Info for $pkg")
+                        onOpenAppInfo(pkg)
+                    }
+                }
+            }
             InputEvent.Action.UP -> {
-                node.onTrigger()
+                val wasLongPress = node.pinchLongPressTriggered
+                node.pinchLongPressTriggered = false
+                cancelPinchHold(node)
+                refreshNodeHoverVisual(node)
+                if (!wasLongPress) {
+                    handleOrbActivated(node)
+                }
+            }
+            InputEvent.Action.CANCEL -> {
+                node.pinchLongPressTriggered = false
+                cancelPinchHold(node)
+                refreshNodeHoverVisual(node)
             }
             else -> {}
         }
@@ -855,7 +1288,7 @@ class HolographicLauncherScene(
                 node.detector.reset()
             }
 
-            val effectiveState = if (update.state == PokeState.IDLE && (node.hoveredByRay || node.hoveredByLaser)) {
+            val effectiveState = if (update.state == PokeState.IDLE && (node.hoveredByRay || node.hoveredByLaser || node.isSelectedForEdit)) {
                 PokeState.PROXIMITY
             } else {
                 update.state
@@ -864,7 +1297,7 @@ class HolographicLauncherScene(
 
             if (update.shouldLaunch) {
                 Log.i(TAG, "Poke launched ${node.id} (dist=${"%.3f".format(minDist)}m)")
-                node.onTrigger()
+                handleOrbActivated(node)
             }
         }
     }
@@ -875,14 +1308,15 @@ class HolographicLauncherScene(
         node.lastState = state
         node.lastDepth = pressDepth01
 
-        node.faceView.updateVisualState(state)
+        node.faceView.updateVisualState(state, selectedForEdit = node.isSelectedForEdit)
 
-        val targetScale = when (state) {
-            PokeState.IDLE -> 1.0f
-            PokeState.PROXIMITY -> 1.15f
-            PokeState.POKING -> 1.28f
+        val hoverMultiplier = when {
+            state == PokeState.POKING -> 1.28f
+            node.isSelectedForEdit -> 1.20f
+            state == PokeState.PROXIMITY -> 1.15f
+            else -> 1.0f
         }
-        node.anchor.setScale(targetScale, Space.PARENT)
+        node.anchor.setScale(node.baseScale * hoverMultiplier, Space.PARENT)
 
         // Tactile radial push-back away from user when poking into the orb.
         val pushM = if (state == PokeState.POKING) pressDepth01 * POKE_PUSH_MAX_M else 0f
@@ -900,8 +1334,16 @@ class HolographicLauncherScene(
         }
     }
 
+    private fun playDoubleConfirmTone() {
+        runCatching {
+            toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP2, 95)
+        }
+    }
+
     private fun clearNodes(list: MutableList<OrbNode>) {
         for (node in list) {
+            node.pinchHoldJob?.cancel()
+            node.pinchHoldJob = null
             runCatching { node.facePanel.parent = null }
             runCatching { node.orbEntity.parent = null }
             runCatching { node.anchor.parent = null }
@@ -915,6 +1357,8 @@ class HolographicLauncherScene(
 
     fun dispose() {
         disposed = true
+        closeAllFeedbackJob?.cancel()
+        closeAllFeedbackJob = null
         stopPuckLaser()
         puckLaserController = null
         observeJob?.cancel()
@@ -923,6 +1367,9 @@ class HolographicLauncherScene(
         trackingJobs.clear()
         clearNodes(appNodes)
         clearNodes(utilityNodes)
+        runCatching { manualEditPanel?.parent = null }
+        manualEditPanel = null
+        manualEditPanelView = null
         runCatching { laserBeamEntity?.parent = null }
         runCatching { laserReticleEntity?.parent = null }
         runCatching { leftFingerCursor?.parent = null }
@@ -960,6 +1407,7 @@ private class BubbleFaceView(
     private val accentColor: Int,
     private val isOpen: Boolean,
     onClick: () -> Unit,
+    onLongClick: (() -> Boolean)? = null,
 ) : LinearLayout(context) {
 
     private val bgDrawable = GradientDrawable().apply {
@@ -980,6 +1428,10 @@ private class BubbleFaceView(
         isClickable = true
         isFocusable = true
         setOnClickListener { onClick() }
+        if (onLongClick != null) {
+            isLongClickable = true
+            setOnLongClickListener { onLongClick() }
+        }
 
         val iconSize = dp(60)
         iconView = ImageView(context).apply {
@@ -1028,19 +1480,24 @@ private class BubbleFaceView(
         fallbackBadge.text = newBadge
     }
 
-    fun updateVisualState(state: PokeState) {
-        when (state) {
-            PokeState.POKING -> {
+    fun updateVisualState(state: PokeState, selectedForEdit: Boolean = false) {
+        when {
+            selectedForEdit -> {
+                bgDrawable.setColor(Color.argb(0xCC, 0x0A, 0x36, 0x52))
+                bgDrawable.setStroke(dp(4), Color.parseColor("#FFFFD166"))
+                labelView.setTextColor(Color.parseColor("#FFFFE599"))
+            }
+            state == PokeState.POKING -> {
                 bgDrawable.setColor(Color.argb(0xCC, 0x0C, 0x42, 0x44))
                 bgDrawable.setStroke(dp(4), Color.parseColor("#FF5CFFE0"))
                 labelView.setTextColor(Color.parseColor("#FF5CFFE0"))
             }
-            PokeState.PROXIMITY -> {
+            state == PokeState.PROXIMITY -> {
                 bgDrawable.setColor(Color.argb(0xA0, 0x10, 0x26, 0x44))
                 bgDrawable.setStroke(dp(3), Color.WHITE)
                 labelView.setTextColor(Color.WHITE)
             }
-            PokeState.IDLE -> {
+            else -> {
                 bgDrawable.setColor(
                     if (isOpen) Color.argb(0x88, 0x09, 0x26, 0x24) else Color.argb(0x70, 0x08, 0x12, 0x24),
                 )

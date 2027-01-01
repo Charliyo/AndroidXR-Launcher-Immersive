@@ -30,6 +30,7 @@ object LauncherLogic {
                 compareByDescending<InstalledApp> { it.lastUsedMs }
                     .thenBy { it.label.lowercase() },
             )
+            SortOrder.MANUAL -> filtered
         }
     }
 
